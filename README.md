@@ -1,0 +1,228 @@
+# Browser2ONVIF
+
+Turn any live webpage, macOS app window, or Mac display into a virtual **ONVIF / RTSP camera** on macOS — discoverable automatically by **UniFi Protect** and other ONVIF-compatible NVRs.
+
+Whether it's a live weather radar, flight tracker, status dashboard, or a native macOS app window, Browser2ONVIF captures webpages via Chrome DevTools Protocol (CDP) or Mac windows/displays via native **ScreenCaptureKit**, encodes to H.264 RTSP using Apple's hardware **`h264_videotoolbox`** encoder (on Windows: NVENC / QuickSync / AMF, with an OpenH264 software fallback), advertises over WS-Discovery (UDP 3702) and ONVIF, and exposes each camera on its own optional dedicated LAN IP so UniFi Protect adopts it like a real hardware camera.
+
+<p align="center">
+  <a href="https://github.com/funnelcloudservices/browser2onvif/releases/latest">
+    <img src="https://img.shields.io/badge/Download_for_macOS-.dmg-0ea5a4?style=for-the-badge&logo=apple&logoColor=white&labelColor=0f172a" alt="Download for macOS (.dmg)" height="44" />
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/funnelcloudservices/browser2onvif/releases/latest">
+    <img src="https://img.shields.io/badge/Download_for_Windows-.exe_(Beta)-0ea5a4?style=for-the-badge&logo=windows&logoColor=white&labelColor=0f172a" alt="Download for Windows (.exe Beta)" height="44" />
+  </a>
+</p>
+<p align="center">
+  <a href="https://funnelcloudservices.github.io/browser2onvif-site/"><strong>Project Website</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://github.com/funnelcloudservices/browser2onvif/releases/latest">All Releases &amp; SHA-256 Checksums</a>
+</p>
+
+## Screenshots
+
+### Cameras Dashboard (Dark & Light Mode)
+![Browser2ONVIF Cameras Dashboard — Dark Mode](docs/screenshots/cameras-dark.png)
+![Browser2ONVIF Cameras Dashboard — Light Mode](docs/screenshots/cameras-light.png)
+
+### Settings & Live Logs
+| Settings | Logs |
+| --- | --- |
+| ![Browser2ONVIF Settings](docs/screenshots/settings-dark.png) | ![Browser2ONVIF Logs](docs/screenshots/logs-dark.png) |
+
+## Features
+
+- **Native macOS Dashboard (`WKWebView`):** Dark, Light, and System appearance sync, live updating camera thumbnails, click-to-expand live preview, one-click ONVIF/RTSP URL copy, start/stop/restart controls, searchable logs, and a menu bar icon.
+- **Webpage, App Window & Display Capture:** Stream headless/visible Chrome webpages or any macOS app window or display via native `ScreenCaptureKit` (`b2o-screencap`) with automatic window re-matching and configurable FPS.
+- **Hardware-Accelerated H.264:** Automatically uses Apple `h264_videotoolbox` for low CPU usage (every Apple Silicon Mac has it; the macOS ffmpeg is a minimal LGPL build without a software H.264 encoder). Windows uses NVENC / QuickSync / AMF and falls back to OpenH264 (`libx264` only in GPL development builds).
+- **Automatic ONVIF & WS-Discovery:** Broadcasts each virtual camera over UDP 3702 (with per-IP rate limiting) so UniFi Protect and other NVRs discover it automatically.
+- **Optional Dedicated LAN IPs:** Assigns each camera its own IP alias on your local subnet so multiple virtual cameras adopt cleanly side-by-side.
+- **NVRs Tab (UniFi Protect, Blue Iris & Generic ONVIF/RTSP):** One tab with three sub-tabs for hooking your virtual cameras up to an NVR:
+  - **UniFi Protect:** optional adoption check against your Protect console (credentials in the macOS Keychain, TOFU TLS pinning).
+  - **Blue Iris:** log in to Blue Iris's live JSON API, automatically match your Browser2ONVIF cameras to Blue Iris cameras, store the Blue Iris password in the macOS Keychain, and copy per-camera, copy-ready Blue Iris setup details.
+  - **Generic / Other NVRs:** one-click copy of each camera's **ONVIF** URL, **RTSP** `/live` URL, and **Snapshot** URL, plus copy-ready presets for **Frigate** (`config.yml` YAML), **Synology Surveillance Station**, **Scrypted**, **Home Assistant**, and **VLC / ffplay**.
+- **Configurable ONVIF Camera Credentials:** One ONVIF user name and password for every camera, **default `admin` / `admin`** unless you change it in **Settings → ONVIF Camera Credentials**. A custom password is stored in the macOS Keychain, and an optional **Require ONVIF authentication** switch refuses unauthenticated ONVIF requests.
+- **Built-in Software Updates:** Checks for new releases in the background once a day (GitHub Releases or a custom HTTPS `updates.json` feed), shows release notes in an in-app banner, and downloads the new `.dmg` with strict SHA-256 verification. Trigger a check anytime from **Settings → Software Updates** or the macOS menu bar (**Browser2ONVIF → Check for Updates…**).
+- **Security & Privacy First:** Strict `127.0.0.1` UI server with 256-bit per-launch auth token, Host/Origin validation, `http://`/`https://` URL validation, Chrome DevTools locked to `127.0.0.1`, macOS Keychain storage via stdin, and Trust-On-First-Use (TOFU) TLS certificate pinning for UniFi Protect. See [SECURITY.md](SECURITY.md) for details.
+
+## Quick Start: Adding Cameras
+
+1. Open **Browser2ONVIF** and click **+ Add Camera**. Pick **Webpage**, **App Window** or **Display**, give it a name, and save.
+2. Click **Start** on the camera (or **Start All**). Each running camera gets its own ONVIF URL, RTSP URL, and, by default, its own LAN IP address.
+3. Add the camera to your NVR (see the **NVRs** tab and the UniFi Protect guide below). When your NVR asks for a login, use the **ONVIF user name and password: `admin` / `admin` by default** (see the next section).
+4. **Be patient:** a newly added camera can take **a few minutes to show up in UniFi Protect** (and in other NVRs that rely on discovery). Keep the camera running; it does not need to be restarted.
+
+## ONVIF Camera Credentials (default `admin` / `admin`)
+
+> **The default ONVIF user name and password are `admin` / `admin` unless you edit them in Settings → ONVIF Camera Credentials.**
+
+Use these when UniFi Protect, Blue Iris, Synology, Scrypted, Home Assistant, or any other ONVIF NVR asks for the camera's login.
+
+- **Where to change them:** **Settings → ONVIF Camera Credentials**. Edit the **Username** and **Password**, then **Save Credentials**. **Reset to Default (admin / admin)** puts both back. Changes apply to running cameras immediately, with no restart.
+- **Where the password lives:** a custom password is stored in the **macOS Keychain** (service `Browser2ONVIF`, account `onvif_password`). Only the user name and the switch below are kept in the settings file, and the password is never logged or shown again by the app. Setting the password to `admin` simply returns to the default.
+- **NVR presets** (NVRs tab) show the configured user name. With the default password they show `admin / admin (default)`; with a custom password they show `<your ONVIF password>` instead of the real one.
+- **Require ONVIF authentication** (off by default): off keeps NVRs that were adopted without a login working. On, every ONVIF request except the pre-login calls the ONVIF spec leaves open (`GetSystemDateAndTime`, `GetCapabilities`, `GetServices`, `GetServiceCapabilities`, `GetWsdlUrl`) and the snapshot URL must carry the user name and password (WS-UsernameToken or HTTP Basic), otherwise it gets `401` / `ter:NotAuthorized`. While it is off, a client that sends a different login is still allowed, but it is noted in the Logs. **The RTSP `/live` video stream itself is not password protected** by this setting.
+- **Security note:** `admin` / `admin` is a well-known default. Anyone on your LAN who can reach a camera's ONVIF port could use it, so change the password and turn on **Require ONVIF authentication** if your network is shared.
+
+## Setting Up UniFi Protect
+
+Browser2ONVIF cameras are discovered and adopted by Protect like real ONVIF cameras. The optional connection below also lets Browser2ONVIF check which cameras your console already has.
+
+**1. Create a dedicated Local-Only Admin on the console**
+
+1. Open your UniFi console (UniFi OS) in a browser and go to **Admins & Users**.
+2. Click **Add Admin**.
+3. Enter a **user name** and a strong **password**, for example a user called `browser2onvif`.
+4. Turn on **Restrict to Local Access Only**.
+5. Give the account permission to manage **Protect** (for example a role with full **UniFi Protect** management).
+6. Save it.
+
+> This is a **local console account**, **not** a UI.com cloud sign-in. Do not use your Ubiquiti / UI.com account name, email address, or password here. That is a different login and will be rejected.
+
+**2. Generate a UniFi Protect API key**
+
+1. On the console, go to **Settings → Control Plane → Integrations**.
+2. Create a new **API key**.
+3. **Copy the full key immediately.** The console may not show it again; if you lose it, create a new one.
+
+**3. Enter them in Browser2ONVIF**
+
+1. In Browser2ONVIF open **NVRs → UniFi Protect**.
+2. Enter the **Console IP** (for example `192.168.1.1`), the **Local Username**, the **Local Password**, and the **API Key**, then click **Save** and **Test Connection**.
+3. The password and API key are stored in the **macOS Keychain**, never in the settings file. Leave a secret box blank to keep the saved one.
+4. The console's self-signed HTTPS certificate is pinned the first time it is seen (use **Reset Pinned Certificate** only if you replaced the console).
+
+**4. Adopt the cameras in Protect**
+
+- Start your camera in Browser2ONVIF. When it appears in UniFi Protect as a third-party / ONVIF device, adopt it with the camera login **`admin` / `admin`** unless you changed it in **Settings → ONVIF Camera Credentials** (then enter the user name and password you saved there).
+- **A newly added camera may take a few minutes to appear in UniFi Protect.** Leave it running and check back.
+
+## Requirements
+
+- macOS 12.3+ (Apple Silicon `arm64`) — ScreenCaptureKit window/display capture requires macOS 12.3+
+- Google Chrome installed in `/Applications/Google Chrome.app` (for webpage cameras)
+- Python 3 (standard library only — no third-party Python packages required)
+- Xcode Command Line Tools (`clang`) to build from source
+- `vendor/ffmpeg` (self-contained, LGPL-only; build it with `./scripts/build_ffmpeg_lgpl.sh`; excluded from git)
+
+## Building from Source
+
+1. Build the bundled ffmpeg once (about 2 minutes; downloads the pinned FFmpeg source and checks its SHA-256). It is a minimal **LGPL** build with VideoToolbox and no Homebrew dependencies:
+
+```bash
+./scripts/build_ffmpeg_lgpl.sh        # writes vendor/ffmpeg
+```
+
+   `build_app.sh` refuses a GPL or dynamically linked ffmpeg (check: `./scripts/verify_ffmpeg_lgpl_macos.sh vendor/ffmpeg`). For a private local build only, `B2O_ALLOW_UNVERIFIED_FFMPEG=1` skips that check; never distribute such a build.
+2. Build and install `Browser2ONVIF.app`:
+
+```bash
+./build_app.sh
+```
+
+Use `./build_app.sh --no-install` to build `Browser2ONVIF.app` in the project directory without copying it to `/Applications`.
+
+## Building a .dmg Installer
+
+`build_dmg.sh` packages `Browser2ONVIF.app` into a compressed, drag-to-Applications disk image using only built-in macOS tools (`hdiutil`, `osascript`, `ditto`, `codesign`, `xcrun notarytool`, `shasum`):
+
+```bash
+./build_dmg.sh
+```
+
+This builds a fresh app (`build_app.sh --no-install`) and writes `dist/Browser2ONVIF-<version>-macOS.dmg` and a matching `.dmg.sha256` checksum. The version comes from the app's `CFBundleShortVersionString`. The `dist/` folder and `*.dmg` files are git-ignored.
+
+| Option | Purpose |
+| --- | --- |
+| `--app <path>` | Package an existing `Browser2ONVIF.app` (for example `/Applications/Browser2ONVIF.app`) instead of building a new one |
+| `--no-finder-layout` | Skip the Finder (AppleScript) window layout. Use over SSH / CI or when you don't want a macOS Automation prompt; the .dmg still works, just without the custom icon arrangement |
+| `--sign <identity>` | Sign the app and .dmg with a Developer ID Application identity (hardened runtime + secure timestamp). Env: `CODESIGN_IDENTITY` |
+| `--notarize [profile]` | Submit the signed .dmg to Apple notarization and staple the ticket, using a `notarytool` keychain profile (create one with `xcrun notarytool store-credentials <profile>`). Env: `NOTARY_PROFILE` |
+
+Other options: `--skip-app-build`, `--version <ver>`, `--out <dir>`, `--entitlements <plist>`, and `--help`. Example:
+
+```bash
+./build_dmg.sh --app /Applications/Browser2ONVIF.app --no-finder-layout
+CODESIGN_IDENTITY="Developer ID Application: <Name> (<TEAMID>)" NOTARY_PROFILE=<profile> ./build_dmg.sh
+```
+
+### Expiring test builds (alpha / beta) vs. release builds
+
+By default a build is a **release** build and **never expires**. For test builds you hand to testers, opt in with `--channel` (the same flags work on `build_app.sh`):
+
+```bash
+./build_dmg.sh                                  # release: never expires (this is what you run on your own Mac)
+./build_dmg.sh --channel beta                   # beta: expires 60 days after the build date
+./build_dmg.sh --channel alpha                  # alpha: expires 30 days after the build date
+./build_dmg.sh --channel beta --expires-days 14 # custom lifetime in days (0 = never expires)
+```
+
+Beta and alpha disk images are named `Browser2ONVIF-<version>-beta-macOS.dmg` / `Browser2ONVIF-<version>-alpha-macOS.dmg`; release images keep `Browser2ONVIF-<version>-macOS.dmg`. With `--app` or `--skip-app-build`, the copy of the app inside the disk image is stamped (before signing) and your original app is left untouched.
+
+The build date and expiry are written to the app's `Info.plist` (`B2OBuildChannel`, `B2OBuildDate`, `B2OExpiresAt`, all UTC). Seven days before the expiry the app shows a **Check for Updates** banner. After it expires, the app will not start cameras (and skips auto-start at launch) and shows a friendly "this build has expired" screen. Saved cameras and settings (`cameras.json`) are never changed, and **Settings → Software Updates** and **Check for Updates** keep working so a tester can grab the newer build. **Settings → Software Updates** also shows the build channel and expiry date. `GET /api/build-info` (same per-launch token as the rest of the API) returns the details.
+
+The Retina installer background is generated by `scripts/generate_dmg_bg.py` into `assets/dmg_background.png` and `assets/dmg_background@2x.png`.
+
+## Software Updates
+
+Browser2ONVIF includes a built-in, dependency-free update checker (`updater.py`):
+
+- **Daily background check:** at most once every 24 hours (toggle in **Settings → Software Updates**), against GitHub Releases (`/releases/latest`) or an optional custom HTTPS `updates.json` feed.
+- **Manual check:** **Settings → Software Updates → Check for Updates**, or the macOS menu bar item **Browser2ONVIF → Check for Updates…**.
+- **Release notes & control:** a dismissible in-app banner and release-notes dialog with download progress and **Skip This Version**.
+- **Verified downloads:** HTTPS-only with TLS verification; the `.dmg` is saved to `~/Downloads` and checked against its published `.dmg.sha256` — mismatched downloads are deleted automatically.
+
+## Architecture
+
+| Component | Role |
+| --- | --- |
+| `macos_shell/main.m` | Native Objective-C AppKit shell (`WKWebView`, menu bar item, macOS appearance sync, `WKNavigationDelegate`) |
+| `macos_shell/screen_capture.m` | Native Objective-C `ScreenCaptureKit` helper (`b2o-screencap`) for macOS window & display capture |
+| `ui_server.py` | Localhost HTTP/SSE API server (`127.0.0.1`, random port, per-launch auth token) |
+| `ui/` | Dashboard web UI (`index.html`, `styles.css`, `app.js`, `icon.png`) |
+| `app_core.py` | Atomic `0600` config (`~/Library/Application Support/Browser2ONVIF/cameras.json`), logging, and Login Item management |
+| `camera.py` & `cdp.py` | Chrome CDP & `b2o-screencap` capture runtimes and `ffmpeg` VideoToolbox pipeline |
+| `onvif_server.py`, `rtsp_server.py`, `discovery.py` | Hardened ONVIF SOAP service, RTSP streaming server, and rate-limited WS-Discovery responder |
+| `netutil.py` | Dedicated LAN IP alias management |
+| `unifi.py` | Optional UniFi Protect adoption check with macOS Keychain & TOFU TLS cert pinning |
+| `onvif_credentials.py` | ONVIF user name / password (default `admin` / `admin`, custom password in Keychain), WS-UsernameToken and HTTP Basic verification, and the "Require ONVIF authentication" policy |
+| `nvr_integrations.py` | Blue Iris JSON API client (login, camera matching, Keychain credentials) and the generic NVR connection-detail/preset generator |
+| `updater.py` | Built-in update checker (daily background check, GitHub Releases / HTTPS feed, SHA-256 verified `.dmg` downloads) |
+| `build_expiry.py` | Opt-in alpha / beta build expiry (reads the `B2O*` keys in `Info.plist`; blocks starting cameras once expired, never touches `cameras.json`) |
+| `build_dmg.sh`, `scripts/generate_dmg_bg.py` | Drag-to-install .dmg packaging and its Retina background art |
+
+## License
+
+Proprietary — All Rights Reserved. See [LICENSE](LICENSE).
+
+
+## Windows 10/11 (preview)
+
+The same Python engine and web UI run on Windows through a small adapter layer (`platform_compat.py` + `platform_win.py`). macOS behaviour is unchanged.
+
+| | macOS | Windows |
+|---|---|---|
+| Settings & logs | ``/Library/Application Support/Browser2ONVIF`, ``/Library/Logs/Browser2ONVIF` | `%LOCALAPPDATA%\Browser2ONVIF`, `%LOCALAPPDATA%\Browser2ONVIF\Logs` |
+| Secrets | Keychain | Credential Manager (`Browser2ONVIF:<account>`) |
+| Hardware H.264 | `h264_videotoolbox` | `h264_nvenc` -> `h264_qsv` -> `h264_amf` (each probed), then OpenH264 (`libopenh264`, part of the LGPL ffmpeg build; `libx264` only in GPL development builds) |
+| Webpage capture | Google Chrome | Google Chrome, Microsoft Edge or Chromium |
+| Window / Display capture | ScreenCaptureKit helper | ffmpeg `ddagrab` (displays) / `gdigrab` (windows, or displays as a fallback) |
+| Dedicated camera IPs | `ifconfig` alias (admin prompt) | `netsh` (app must run as administrator; otherwise cameras share the PC's IP on their own ONVIF/RTSP ports) |
+| Open at login | LaunchAgent | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
+| Build stamp | `Info.plist` | `build_info.json` next to `Browser2ONVIF.exe` |
+| Installer | `.dmg` | `Browser2ONVIF-<ver>[-beta or -alpha]-Windows-Setup.exe` (Inno Setup) |
+
+Build on Windows (Python 3.10+; PyInstaller, Pillow, a pinned and SHA-256-verified LGPL ffmpeg and Inno Setup are fetched automatically):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\build_win.ps1 -Channel beta
+```
+
+The installer offers a desktop shortcut, Open at sign-in, Windows Firewall rules (UDP 3702 discovery, TCP 8100-8199 ONVIF, TCP 8600-8699 RTSP) and an optional "always run as administrator" switch for dedicated camera IPs. The ONVIF login is still `admin` / `admin` unless you change it in Settings.
+
+GitHub Actions (`.github/workflows/build-release.yml`) runs every test suite, then builds the macOS `.dmg` and the Windows `Setup.exe` (with `.sha256` files) from the same commit. Pushing a `v*` tag also creates a draft GitHub Release with both installers.
+
+## Licenses and third-party notices
+
+Browser2ONVIF is proprietary software (see [LICENSE](LICENSE)). It ships FFmpeg as a separate **LGPL** executable
+(no GPL or nonfree parts) plus a few other open-source pieces; their licenses, versions, checksums and source locations are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and copied into each app under `licenses/`.

@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Browser2ONVIF</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js"></script>
+</head>
+<body>
+  <div class="titlebar-drag" aria-hidden="true"></div>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-mark"><img src="icon.png" alt="Browser2ONVIF" class="brand-icon" width="28" height="28"></div>
+          <div class="brand-text">
+            <span class="brand-name">Browser2ONVIF</span>
+            <span class="brand-sub">Virtual ONVIF cameras</span>
+          </div>
+        </div>
+        <span id="liveCount" class="pill live-pill">0 live</span>
+      </div>
+
+      <nav class="nav" aria-label="Main">
+        <button type="button" class="nav-item active" data-view="cameras">
+          <svg viewBox="0 0 24 24"><path d="M4 7h11v10H4zM15 10l5-3v10l-5-3" /></svg><span>Cameras</span>
+        </button>
+        <button type="button" class="nav-item" data-view="nvrs">
+          <svg viewBox="0 0 24 24"><path d="M12 3l8 4v5c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V7z" /></svg><span>NVRs</span>
+        </button>
+        <button type="button" class="nav-item" data-view="logs">
+          <svg viewBox="0 0 24 24"><path d="M5 5h14M5 10h14M5 15h9M5 20h6" /></svg><span>Logs</span>
+        </button>
+        <button type="button" class="nav-item" data-view="settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1" /></svg><span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="section-label">Cameras</div>
+        <ul id="sidebarCameras" class="side-cams"></ul>
+        <button type="button" id="sidebarAdd" class="side-add">+ Add Camera</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div id="connBanner" class="conn-banner" hidden></div>
+      <div id="updateBanner" class="update-banner" role="status" hidden>
+        <span class="update-banner-icon" aria-hidden="true">&#x2B06;</span>
+        <span id="updateBannerText" class="update-banner-text"></span>
+        <button type="button" id="updateBannerView" class="btn btn-primary">View Update</button>
+        <button type="button" id="updateBannerDismiss" class="icon-btn" aria-label="Dismiss update notice" title="Dismiss">&#x2715;</button>
+      </div>
+
+      <div id="expiryBanner" class="expiry-banner" role="status" hidden>
+        <span class="expiry-banner-icon" aria-hidden="true">&#x23F3;</span>
+        <span id="expiryBannerText" class="expiry-banner-text"></span>
+        <button type="button" id="expiryBannerCheck" class="btn btn-primary">Check for Updates</button>
+      </div>
+
+      <section id="view-cameras" class="view active">
+        <header class="view-header">
+          <div>
+            <h1>Cameras</h1>
+            <p class="subtitle">Each webpage, Mac app window, or display becomes an ONVIF camera that UniFi Protect discovers on your network.</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" id="startAll" class="btn btn-secondary">&#9654;&#xFE0E; Start All</button>
+            <button type="button" id="stopAll" class="btn btn-secondary">&#9632;&#xFE0E; Stop All</button>
+            <button type="button" id="addCamera" class="btn btn-primary">+ Add Camera</button>
+          </div>
+        </header>
+        <div id="cameraGrid" class="camera-grid"></div>
+        <div id="emptyState" class="empty-state" hidden>
+          <div class="empty-icon" aria-hidden="true">&#9673;</div>
+          <h2>No cameras yet</h2>
+          <p>Add a webpage (like a weather radar or a live map), a Mac app window, or a whole display, and it shows up in UniFi Protect as a camera.</p>
+          <button type="button" id="emptyAdd" class="btn btn-primary">+ Add Camera</button>
+        </div>
+      </section>
+
+      <section id="view-nvrs" class="view">
+        <header class="view-header">
+          <div>
+            <h1>NVRs</h1>
+            <p class="subtitle">Connect your cameras to UniFi Protect, Blue Iris, or any other recorder that speaks ONVIF or RTSP. Secrets are stored in the macOS Keychain.</p>
+          </div>
+        </header>
+        <div id="nvrTabs" class="segmented nvr-tabs" role="tablist" aria-label="NVR type">
+          <button type="button" role="tab" class="active" aria-selected="true" aria-controls="nvrPanel-unifi" data-nvr-tab="unifi">UniFi Protect</button>
+          <button type="button" role="tab" aria-selected="false" aria-controls="nvrPanel-blueiris" data-nvr-tab="blueiris">Blue Iris</button>
+          <button type="button" role="tab" aria-selected="false" aria-controls="nvrPanel-generic" data-nvr-tab="generic">Generic / Other NVRs</button>
+        </div>
+
+        <div id="nvrPanel-unifi" class="nvr-panel" role="tabpanel" data-nvr-panel="unifi">
+        <p class="hint nvr-lead">Optional. Lets the app check which cameras your console already has.</p>
+        <p class="hint cred-hint" data-cred-hint></p>
+        <p class="hint cred-hint-sub">Newly added cameras can take a few minutes to show up in UniFi Protect.</p>
+        <form id="unifiForm" class="panel form" autocomplete="off">
+          <div class="form-grid">
+            <label class="field">
+              <span class="field-label">Console Address</span>
+              <input id="unifiHost" type="text" placeholder="192.168.1.1" spellcheck="false">
+            </label>
+            <label class="field">
+              <span class="field-label">Local Admin</span>
+              <input id="unifiUser" type="text" placeholder="local-admin" spellcheck="false">
+            </label>
+            <label class="field">
+              <span class="field-label">Password <span id="pwBadge" class="badge keychain unsaved">Not saved</span></span>
+              <span class="secret-wrap"><input id="unifiPassword" type="password" placeholder="Local admin password"><button type="button" class="eye-btn" data-toggle="unifiPassword" aria-label="Show password" aria-pressed="false" title="Show password"><svg class="eye-open" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg><svg class="eye-closed" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.1A10.4 10.4 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-3.2 4M6.6 6.6C3.9 8.3 2 12 2 12s3.6 7 10 7c1.7 0 3.2-.5 4.5-1.2M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button></span>
+            </label>
+            <label class="field">
+              <span class="field-label">API Key <span id="keyBadge" class="badge keychain unsaved">Not saved</span></span>
+              <span class="secret-wrap"><input id="unifiKey" type="password" placeholder="Integration API key" spellcheck="false"><button type="button" class="eye-btn" data-toggle="unifiKey" aria-label="Show API key" aria-pressed="false" title="Show API key"><svg class="eye-open" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg><svg class="eye-closed" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.1A10.4 10.4 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-3.2 4M6.6 6.6C3.9 8.3 2 12 2 12s3.6 7 10 7c1.7 0 3.2-.5 4.5-1.2M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button></span>
+            </label>
+          </div>
+          <p class="hint">Create the API key on the console under Settings &rarr; Control Plane &rarr; Integrations. Leave a secret blank to keep the saved one.</p>
+          <div class="form-actions">
+            <button type="submit" id="unifiSave" class="btn btn-secondary">Save</button>
+            <button type="button" id="unifiCheck" class="btn btn-primary">Test Connection</button>
+            <button type="button" id="unifiResetPin" class="btn btn-secondary" title="Forget the console's pinned HTTPS certificate">Reset Pinned Certificate</button>
+          </div>
+          <p class="hint">Consoles use a self-signed HTTPS certificate. The first one Browser2ONVIF sees is pinned, and nothing is sent if it later changes. Reset the pin only if you replaced the console or its certificate.</p>
+          <div id="unifiResult" class="banner" hidden></div>
+        </form>
+        </div>
+
+        <div id="nvrPanel-blueiris" class="nvr-panel" role="tabpanel" data-nvr-panel="blueiris" hidden>
+          <p class="hint cred-hint" data-cred-hint></p>
+          <p class="hint nvr-lead">Optional. Sign in to Blue Iris to see which Browser2ONVIF cameras it already has. The password is never sent: Blue Iris' challenge/response login sends only a one-time hash.</p>
+          <form id="biForm" class="panel form" autocomplete="off">
+            <div class="form-grid">
+              <label class="field">
+                <span class="field-label">Host and port</span>
+                <input id="biHost" type="text" placeholder="192.168.1.50:81" spellcheck="false">
+              </label>
+              <label class="field">
+                <span class="field-label">Username</span>
+                <input id="biUser" type="text" placeholder="blueiris-user" spellcheck="false">
+              </label>
+              <label class="field">
+                <span class="field-label">Password <span id="biPwBadge" class="badge keychain unsaved">Not saved</span></span>
+                <span class="secret-wrap"><input id="biPassword" type="password" placeholder="Blue Iris password"><button type="button" class="eye-btn" data-toggle="biPassword" aria-label="Show password" aria-pressed="false" title="Show password"><svg class="eye-open" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg><svg class="eye-closed" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.1A10.4 10.4 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-3.2 4M6.6 6.6C3.9 8.3 2 12 2 12s3.6 7 10 7c1.7 0 3.2-.5 4.5-1.2M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button></span>
+              </label>
+              <div class="field">
+                <span class="field-label">Connection</span>
+                <div class="check-row">
+                  <label class="check"><input id="biHttps" type="checkbox"> Use HTTPS</label>
+                  <label id="biVerifyWrap" class="check" hidden><input id="biVerify" type="checkbox" checked> Verify certificate</label>
+                </div>
+              </div>
+            </div>
+            <p class="hint">Leave the password blank to keep the saved one. Turn off Verify certificate only for a self-signed Blue Iris certificate on your own network. Test Connection uses what is typed here without saving it.</p>
+            <div class="form-actions">
+              <button type="submit" id="biSave" class="btn btn-secondary">Save</button>
+              <button type="button" id="biTest" class="btn btn-primary">Test Connection</button>
+            </div>
+            <div id="biResult" class="banner" hidden></div>
+          </form>
+          <div id="biStatus" class="nvr-status" hidden></div>
+          <h2 class="nvr-heading">Add to Blue Iris</h2>
+          <p class="hint nvr-lead">Per-camera values for Blue Iris' Add camera dialog. Start a camera first so it has its own address.</p>
+          <div id="biCameras" class="nvr-cards"></div>
+        </div>
+
+        <div id="nvrPanel-generic" class="nvr-panel" role="tabpanel" data-nvr-panel="generic" hidden>
+          <p class="hint nvr-lead">Any recorder that supports ONVIF or RTSP can use a Browser2ONVIF camera. Pick a camera, copy its details, or grab a ready-made preset. Use the ONVIF login below if your NVR asks for one.</p>
+          <p class="hint cred-hint" data-cred-hint></p>
+          <div class="nvr-toolbar">
+            <label class="field nvr-camera-field">
+              <span class="field-label">Camera</span>
+              <select id="nvrCamera" class="select"></select>
+            </label>
+          </div>
+          <div id="nvrEmpty" class="empty-state" hidden>
+            <div class="empty-icon" aria-hidden="true">&#9673;</div>
+            <h2>No cameras yet</h2>
+            <p>Add a camera on the Cameras page, then come back for its connection details.</p>
+          </div>
+          <div id="nvrGeneric" hidden>
+            <div id="nvrNote" class="banner pending" hidden></div>
+            <div id="nvrCopyGrid" class="copy-grid"></div>
+            <h2 class="nvr-heading">Presets</h2>
+            <div id="nvrPresetTabs" class="segmented preset-tabs" role="tablist" aria-label="NVR preset"></div>
+            <div id="nvrPreset" class="preset-body" role="tabpanel"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-logs" class="view">
+        <header class="view-header">
+          <div>
+            <h1>Logs</h1>
+            <p class="subtitle" id="logCount">0 lines</p>
+          </div>
+          <div class="toolbar">
+            <input id="logSearch" class="search" type="search" placeholder="Search logs" spellcheck="false">
+            <select id="logFilter" class="select">
+              <option value="all">All messages</option>
+              <option value="errors">Errors only</option>
+              <option value="camera">Camera messages</option>
+            </select>
+            <label class="check"><input id="autoScroll" type="checkbox" checked> Auto-scroll</label>
+            <button type="button" id="copyLogs" class="btn btn-secondary">Copy Logs</button>
+            <button type="button" id="clearLogs" class="btn btn-ghost">Clear</button>
+          </div>
+        </header>
+        <pre id="logView" class="log-view"></pre>
+      </section>
+
+      <section id="view-settings" class="view">
+        <header class="view-header">
+          <div>
+            <h1>Settings</h1>
+            <p class="subtitle">Appearance and startup behavior for this Mac.</p>
+          </div>
+        </header>
+        <div class="panel settings-list appearance-panel">
+          <div class="setting">
+            <div>
+              <div class="setting-title">Appearance</div>
+              <div class="setting-desc">Follow macOS, or keep the app dark or light.</div>
+            </div>
+            <div id="themeSwitch" class="segmented" role="radiogroup" aria-label="Appearance">
+              <button type="button" role="radio" data-theme-choice="system">System</button>
+              <button type="button" role="radio" data-theme-choice="dark">Dark</button>
+              <button type="button" role="radio" data-theme-choice="light">Light</button>
+            </div>
+          </div>
+        </div>
+        <form id="onvifCredsForm" class="panel settings-list onvif-creds-panel" autocomplete="off">
+          <div class="setting">
+            <div>
+              <div class="setting-title">ONVIF Camera Credentials</div>
+              <div class="setting-desc">Default credentials are <code>admin</code> / <code>admin</code> unless you edit them here. Used by UniFi Protect, Blue Iris, Synology, and other ONVIF NVRs.</div>
+            </div>
+            <span id="ocBadge" class="badge keychain unsaved">Default</span>
+          </div>
+          <div class="form-grid oc-grid">
+            <label class="field">
+              <span class="field-label">Username</span>
+              <input id="ocUsername" type="text" placeholder="admin" spellcheck="false" autocomplete="off" maxlength="64">
+            </label>
+            <label class="field">
+              <span class="field-label">Password</span>
+              <span class="secret-wrap"><input id="ocPassword" type="password" placeholder="admin (default)" spellcheck="false" autocomplete="new-password" maxlength="128"><button type="button" class="eye-btn" data-toggle="ocPassword" aria-label="Show password" aria-pressed="false" title="Show password"><svg class="eye-open" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg><svg class="eye-closed" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.1A10.4 10.4 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-3.2 4M6.6 6.6C3.9 8.3 2 12 2 12s3.6 7 10 7c1.7 0 3.2-.5 4.5-1.2M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button></span>
+            </label>
+          </div>
+          <label class="setting">
+            <div>
+              <div class="setting-title">Require ONVIF authentication</div>
+              <div class="setting-desc">Off keeps older NVR connections that send no login working. On refuses ONVIF requests (and the snapshot) that do not carry this user name and password. The RTSP video stream itself stays open.</div>
+            </div>
+            <span class="switch"><input id="ocRequire" type="checkbox"><span class="slider"></span></span>
+          </label>
+          <div class="setting oc-actions">
+            <div id="ocStatus" class="oc-status" role="status" aria-live="polite"></div>
+            <div class="upd-feed-actions">
+              <button type="button" id="ocReset" class="btn btn-ghost">Reset to Default (admin / admin)</button>
+              <button type="submit" id="ocSave" class="btn btn-primary">Save Credentials</button>
+            </div>
+          </div>
+          <p class="hint oc-hint">A custom password is stored in the macOS Keychain, never in the settings file. Changes apply to running cameras immediately.</p>
+        </form>
+        <div class="panel settings-list">
+          <label class="setting">
+            <div>
+              <div class="setting-title">Open at login</div>
+              <div class="setting-desc">Launch Browser2ONVIF automatically when you log in to this Mac.</div>
+            </div>
+            <span class="switch"><input id="openAtLogin" type="checkbox"><span class="slider"></span></span>
+          </label>
+          <label class="setting">
+            <div>
+              <div class="setting-title">Start cameras when the app opens</div>
+              <div class="setting-desc">Every saved camera starts streaming as soon as the app launches.</div>
+            </div>
+            <span class="switch"><input id="startOnOpen" type="checkbox"><span class="slider"></span></span>
+          </label>
+        </div>
+        <div class="panel settings-list updates-panel" id="updatesPanel">
+          <div class="setting">
+            <div>
+              <div class="setting-title">Software Updates</div>
+              <div class="setting-desc"><span id="updVersion">Version &hellip;</span> &middot; Last checked: <span id="updLastChecked">never</span></div>
+              <div class="setting-desc" id="updBuildLine">Build: <span id="updBuildChannel" class="badge build-badge">Release</span> <span id="updBuildExpiry">Never expires</span></div>
+              <div id="updStatus" class="upd-status" role="status" aria-live="polite"><span class="status-dot"></span><span id="updStatusText">Not checked yet.</span></div>
+            </div>
+            <button type="button" id="updCheck" class="btn btn-secondary">Check for Updates</button>
+          </div>
+          <label class="setting">
+            <div>
+              <div class="setting-title">Check automatically every day</div>
+              <div class="setting-desc">Looks for a new release once a day. Nothing is downloaded until you ask.</div>
+            </div>
+            <span class="switch"><input id="autoCheckUpdates" type="checkbox"><span class="slider"></span></span>
+          </label>
+          <details class="setting-details" id="updFeedDetails">
+            <summary>Custom Update Feed URL (HTTPS)</summary>
+            <div class="field upd-feed-field">
+              <input id="updFeedUrl" type="text" spellcheck="false" autocomplete="off" placeholder="https://example.com/updates.json">
+              <div class="upd-feed-actions">
+                <button type="button" id="updFeedSave" class="btn btn-secondary">Save</button>
+                <button type="button" id="updFeedReset" class="btn btn-ghost">Use Default</button>
+              </div>
+            </div>
+            <p class="hint">Leave empty to use the official GitHub Releases feed. Only https:// addresses are accepted. Accepts an updates.json file or a GitHub Releases API URL.</p>
+          </details>
+        </div>
+        <p class="hint footnote" id="settingsFootnote">Dedicated addresses ask for your Mac password once per batch. Screen Recording permission is only needed for App Window and Display cameras; Webpage cameras never need it.</p>
+      </section>
+    </main>
+  </div>
+
+  <div id="cameraModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="cameraModalTitle">
+    <form id="cameraForm" class="modal-card" autocomplete="off">
+      <h2 id="cameraModalTitle">Add Camera</h2>
+      <div class="field">
+        <span class="field-label">Source</span>
+        <div id="sourceSwitch" class="segmented source-switch" role="radiogroup" aria-label="Camera source">
+          <button type="button" role="radio" data-source="webpage">Webpage</button>
+          <button type="button" role="radio" data-source="window">App Window</button>
+          <button type="button" role="radio" data-source="display">Display</button>
+        </div>
+      </div>
+      <label class="field">
+        <span class="field-label">Name</span>
+        <input id="camName" type="text" placeholder="Weather Radar">
+      </label>
+      <label class="field webpage-only">
+        <span class="field-label">Webpage</span>
+        <input id="camUrl" type="text" placeholder="https://example.com/live-map" spellcheck="false">
+      </label>
+      <div id="screenFields" class="screen-only" hidden>
+        <div class="field">
+          <span class="field-label"><span id="pickerLabel">App Window</span><button type="button" id="capRefresh" class="link-btn">&#x21bb;&#xFE0E; Refresh</button></span>
+          <div id="capPermission" class="cap-notice" hidden>
+            <div class="cap-notice-text">
+              <strong>Screen Recording access needed</strong>
+              <span>macOS has to allow Browser2ONVIF to record the screen before it can list or capture windows and displays. After you allow it, quit and reopen Browser2ONVIF.</span>
+            </div>
+            <button type="button" id="capGrant" class="btn btn-primary">Grant Screen Recording Access</button>
+          </div>
+          <div id="capList" class="cap-list" role="listbox" aria-labelledby="pickerLabel"></div>
+          <div id="capStatus" class="cap-status" aria-live="polite"></div>
+        </div>
+        <label class="field fps-field">
+          <span class="field-label">Frame rate</span>
+          <select id="camFps" class="select">
+            <option value="10">10 fps</option>
+            <option value="15" selected>15 fps</option>
+            <option value="24">24 fps</option>
+            <option value="30">30 fps</option>
+          </select>
+        </label>
+      </div>
+      <div class="toggles">
+        <label class="setting compact webpage-only">
+          <div><div class="setting-title">Headless</div><div class="setting-desc">No visible window. Best-effort for dashboards and live maps.</div></div>
+          <span class="switch"><input id="camHeadless" type="checkbox"><span class="slider"></span></span>
+        </label>
+        <label class="setting compact webpage-only">
+          <div><div class="setting-title">View only</div><div class="setting-desc">Block clicks in the Chrome window.</div></div>
+          <span class="switch"><input id="camViewOnly" type="checkbox"><span class="slider"></span></span>
+        </label>
+        <label class="setting compact">
+          <div><div class="setting-title">Dedicated IP address</div><div class="setting-desc">Give this camera its own address in .200&ndash;.230.</div></div>
+          <span class="switch"><input id="camDedicated" type="checkbox" checked><span class="slider"></span></span>
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="camCancel" class="btn btn-ghost">Cancel</button>
+        <button type="submit" id="camSave" class="btn btn-primary">Add Camera</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="expiredOverlay" class="expired-overlay" role="alertdialog" aria-modal="true" aria-labelledby="expiredTitle" aria-describedby="expiredText" hidden>
+    <div class="expired-card">
+      <div class="expired-icon" aria-hidden="true">&#x23F3;</div>
+      <h2 id="expiredTitle">This test build has expired</h2>
+      <p id="expiredText" class="expired-text"></p>
+      <p class="hint">Your saved cameras and settings are safe and have not been changed. Cameras will not start until you install a newer build.</p>
+      <div class="modal-actions expired-actions">
+        <button type="button" id="expiredDismiss" class="btn btn-ghost">Continue to Settings &amp; Logs</button>
+        <button type="button" id="expiredCheck" class="btn btn-primary">Check for Updates</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="updateModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="updateTitle">
+    <div class="modal-card update-card">
+      <header class="update-head">
+        <div>
+          <h2 id="updateTitle">Update available</h2>
+          <div class="update-versions"><span id="updVersions" class="badge"></span><span id="updPublished" class="update-date"></span></div>
+        </div>
+        <button type="button" id="updateClose" class="icon-btn" aria-label="Close" title="Close (Esc)">&#x2715;</button>
+      </header>
+      <div id="updateWarn" class="banner error" hidden></div>
+      <div class="field-label">Release notes</div>
+      <pre id="updateNotes" class="update-notes" tabindex="0"></pre>
+      <div id="updateProgress" class="update-progress" hidden>
+        <div class="progress-track"><div id="updateProgressBar" class="progress-bar"></div></div>
+        <div id="updateProgressText" class="hint"></div>
+      </div>
+      <div id="updateVerified" class="badge verified-badge" hidden></div>
+      <div class="modal-actions update-actions">
+        <button type="button" id="updateSkip" class="btn btn-ghost">Skip This Version</button>
+        <span class="spacer"></span>
+        <button type="button" id="updatePage" class="btn btn-secondary">View Release Page</button>
+        <button type="button" id="updateOpen" class="btn btn-secondary" hidden>Open Downloaded DMG</button>
+        <button type="button" id="updateDownload" class="btn btn-primary">Download &amp; Verify (.dmg)</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="previewModal" class="modal preview-modal" role="dialog" aria-modal="true" aria-labelledby="previewName">
+    <div class="preview-card">
+      <header class="preview-head">
+        <div class="preview-title">
+          <span id="previewDot" class="status-dot running"></span>
+          <h2 id="previewName">Camera</h2>
+          <span id="previewIp" class="pill ip-pill"></span>
+          <span class="badge live-chip">LIVE</span>
+        </div>
+        <button type="button" id="previewClose" class="icon-btn" aria-label="Close preview" title="Close (Esc)">&#x2715;</button>
+      </header>
+      <div class="preview-stage">
+        <img id="previewImg" alt="">
+        <div id="previewOffline" class="offline"><span class="offline-icon">&#9678;</span><span class="offline-text">Waiting for the first frame&hellip;</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

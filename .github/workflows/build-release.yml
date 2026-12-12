@@ -1,0 +1,175 @@
+name: Build & Release (macOS + Windows)
+
+# One commit -> macOS .dmg and Windows Setup.exe (each with a .sha256), built from the same SHA.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Build channel (beta expires after 60 days, alpha after 30, release never)"
+        type: choice
+        options: [release, beta, alpha]
+        default: beta
+      expires_days:
+        description: "Optional lifetime override in days (0 = never expires; empty = channel default)"
+        type: string
+        required: false
+        default: ""
+  push:
+    tags: ["v*"]
+
+# Default to read-only; only the release job below is granted contents: write.
+permissions:
+  contents: read
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || (contains(github.ref_name, '-alpha') && 'alpha') || (contains(github.ref_name, '-beta') && 'beta') || 'release' }}
+  EXPIRES_DAYS: ${{ inputs.expires_days }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  test:
+    name: Tests (all 10 suites)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install --upgrade pillow pyyaml
+      - name: Run suites
+        run: |
+          set -e
+          for t in tests/test_build_expiry.py tests/test_nvr_integrations.py tests/test_onvif_credentials.py \
+                   tests/test_screen_capture.py tests/test_security_hardening.py tests/test_updater.py \
+                   tests/smoke_test_ui.py tests/test_windows_port.py tests/test_lgpl_ffmpeg.py; do
+            echo "::group::$t"; python "$t"; echo "::endgroup::"
+          done
+          python -m unittest -v tests/test_dmg_packaging.py
+
+  build-macos:
+    name: macOS .dmg
+    needs: test
+    runs-on: macos-14   # Apple Silicon (arm64)
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache the LGPL ffmpeg
+        id: ffcache
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/ffmpeg
+            vendor/FFMPEG-COPYING.LGPLv2.1
+          # ffmpeg version, source SHA-256 and every configure flag live in this script
+          key: ffmpeg-lgpl-macos-arm64-v1-${{ hashFiles('scripts/build_ffmpeg_lgpl.sh') }}
+      - name: Build a self-contained LGPL ffmpeg with VideoToolbox (about 2 minutes, cached afterwards)
+        if: steps.ffcache.outputs.cache-hit != 'true'
+        run: ./scripts/build_ffmpeg_lgpl.sh
+      - name: Verify ffmpeg (otool -L has system libraries only, LGPL, no GPL, VideoToolbox)
+        run: ./scripts/verify_ffmpeg_lgpl_macos.sh vendor/ffmpeg
+      - name: Version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then v="$GITHUB_REF_NAME"; v="${v#v}"; else v="$(sed -n 's/^APP_VERSION = "\(.*\)"/\1/p' updater.py)"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Build .dmg
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          args=(--channel "$CHANNEL" --version "$VERSION" --no-finder-layout)
+          if [[ -n "$EXPIRES_DAYS" ]]; then args+=(--expires-days "$EXPIRES_DAYS"); fi
+          ./build_dmg.sh "${args[@]}"
+          ls -la dist
+      - name: Verify the shipped .dmg (ffmpeg inside the .app is self-contained and LGPL)
+        run: |
+          set -euo pipefail
+          dmg="$(ls dist/*.dmg | head -n 1)"
+          mnt="$(mktemp -d)"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt" >/dev/null
+          trap 'hdiutil detach "$mnt" -quiet || true' EXIT
+          app="$mnt/Browser2ONVIF.app/Contents/Resources"
+          ./scripts/verify_ffmpeg_lgpl_macos.sh "$app/ffmpeg"
+          test -s "$app/licenses/THIRD_PARTY_NOTICES.md" && test -s "$app/licenses/FFMPEG-COPYING.LGPLv2.1"
+          echo "dmg size: $(du -h "$dmg" | cut -f1)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser2onvif-macos
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows Setup.exe
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") { $v = $env:GITHUB_REF_NAME.TrimStart("v") } else { $v = (Select-String -Path updater.py -Pattern '^APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value }
+          "version=$v" >> $env:GITHUB_OUTPUT
+      - name: Build installer
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $a = @{ Channel = $env:CHANNEL; Version = $env:VERSION }
+          if ($env:EXPIRES_DAYS) { $a.ExpiresDays = $env:EXPIRES_DAYS }
+          ./windows/build_win.ps1 @a
+          Get-ChildItem dist
+      - name: Verify the bundled ffmpeg.exe is the LGPL build
+        shell: pwsh
+        run: |
+          $ff = Get-ChildItem dist\Browser2ONVIF -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $ff) { throw "ffmpeg.exe is not in the app folder" }
+          $info = & $ff.FullName -hide_banner -version | Out-String
+          Write-Host (($info -split "\r?\n")[0..2] -join [Environment]::NewLine)
+          if ($info -match '--enable-gpl|--enable-nonfree|--enable-libx264') { throw "bundled ffmpeg is not an LGPL build" }
+          $enc = & $ff.FullName -hide_banner -encoders | Out-String
+          foreach ($e in 'h264_nvenc', 'h264_qsv', 'h264_amf', 'libopenh264') { if ($enc -notmatch " $e ") { throw "bundled ffmpeg lacks $e" } }
+          if ($enc -match ' libx264 ') { throw "libx264 (GPL) is present" }
+          Write-Host "ffmpeg.exe: LGPL, with NVENC / QuickSync / AMF and OpenH264"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser2onvif-windows
+          path: |
+            dist/*-Windows-Setup.exe
+            dist/*-Windows-Setup.exe.sha256
+          if-no-files-found: error
+
+  release:
+    name: Draft GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ls -la artifacts
+          prerelease=""
+          if [[ "$CHANNEL" != "release" ]]; then prerelease="--prerelease"; fi
+          gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --draft $prerelease \
+            --title "Browser2ONVIF $GITHUB_REF_NAME" --generate-notes --target "$GITHUB_SHA"

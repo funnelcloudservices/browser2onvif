@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+"""Update-checker tests (Linux, no Mac needed). A real local HTTPS server (self-signed cert, trusted only inside
+the tests) plays the update feed / GitHub Releases / download host, so TLS, redirects, size caps, streaming,
+SHA-256 verification and the /api/updates/* routes are exercised end to end."""
+import hashlib, http.server, json, os, plistlib, re, socket, ssl, subprocess, sys, tempfile, threading, time
+import urllib.error, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+TMP = tempfile.mkdtemp(prefix="b2o-upd-")
+os.environ["HOME"] = TMP
+sys.path[:0] = [ROOT]
+
+import app_core, camera, netutil, ui_server, updater  # noqa: E402
+
+results = []
+
+
+def ok(cond, label):
+    results.append(bool(cond))
+    print(("PASS " if cond else "FAIL ") + label, flush=True)
+
+
+def section(name):
+    print("== " + name, flush=True)
+
+
+def raises(exc, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc as error:
+        return error
+    except Exception as error:  # wrong type
+        print("   unexpected", type(error).__name__, error)
+        return None
+    return None
+
+
+# ---------------------------------------------------------------- TLS fixtures
+def make_cert(name):
+    key, crt = os.path.join(TMP, name + ".key"), os.path.join(TMP, name + ".crt")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt, "-days", "2",
+                    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return key, crt
+
+
+KEY_A, CRT_A = make_cert("a")
+KEY_B, CRT_B = make_cert("b")
+updater._ssl_context = lambda: ssl.create_default_context(cafile=CRT_A)   # trust only fixture A
+
+PAYLOAD = (b"B2O-DMG-PAYLOAD-" + bytes(range(256))) * 3000   # ~780 KB -> several progress callbacks
+PAYLOAD_SHA = hashlib.sha256(PAYLOAD).hexdigest()
+state = {"seen_ua": [], "payload": PAYLOAD, "paths": []}
+
+
+updater.platform.mac_ver = lambda: ("14.5", ("", "", ""), "arm64")   # pretend to be a Mac on macOS 14.5
+
+
+class QuietServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):   # clients hanging up mid-response is part of the tests
+        pass
+
+
+class Feed(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, body=b"", ctype="application/json", extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def base(self):
+        return f"https://127.0.0.1:{self.server.server_address[1]}"
+
+    def do_GET(self):
+        state["seen_ua"].append(self.headers.get("User-Agent"))
+        state["paths"].append(self.path)
+        b = self.base()
+        p = self.path
+        dl = b + "/dl/Browser2ONVIF-2.1.0-macOS.dmg"
+        if p == "/updates.json":
+            return self.reply(200, {"version": "2.1.0", "published_at": "2026-12-20T00:00:00Z", "release_notes": "Fixes <b>things</b>\n<script>alert(1)<" + "/script>",
+                                    "download_url": dl, "sha256": PAYLOAD_SHA.upper(), "release_page_url": b + "/releases/2.1.0", "min_macos_version": "12.3"})
+        if p == "/updates-same.json":
+            return self.reply(200, {"version": "v2.0.0", "published_at": "2026-12-01T00:00:00Z", "release_notes": "same"})
+        if p == "/updates-older.json":
+            return self.reply(200, {"version": "1.9.9"})
+        if p == "/updates-beta.json":
+            return self.reply(200, {"version": "2.1.0-beta.1", "download_url": dl})
+        if p == "/updates-newmac.json":
+            return self.reply(200, {"version": "3.0.0", "download_url": dl, "min_macos_version": "99.0"})
+        if p == "/updates-nodl.json":
+            return self.reply(200, {"version": "2.2.0", "release_page_url": b + "/releases/2.2.0"})
+        if p == "/updates-badsha.json":
+            return self.reply(200, {"version": "2.2.0", "download_url": dl, "sha256": "nothex"})
+        if p == "/updates-httpdl.json":
+            return self.reply(200, {"version": "2.2.0", "download_url": "http://example.com/a.dmg"})
+        if p == "/updates-badver.json":
+            return self.reply(200, {"version": "banana"})
+        if p == "/updates-wrongsha.json":
+            return self.reply(200, {"version": "2.1.0", "download_url": dl, "sha256": "0" * 64})
+        if p == "/updates-nosha.json":
+            return self.reply(200, {"version": "2.1.0", "download_url": dl})
+        if p == "/updates-mac.json":
+            return self.reply(200, {"version": "2.1.0", "published_at": "2027-06-01T00:00:00Z", "download_url": dl})
+        if p == "/gh/latest":
+            return self.reply(200, {"tag_name": "v2.1.0", "name": "2.1.0", "body": "## Notes\n- one\n- two", "html_url": b + "/releases/tag/v2.1.0",
+                                    "published_at": "2026-12-20T12:00:00Z", "draft": False, "prerelease": False,
+                                    "assets": [{"name": "source.zip", "browser_download_url": b + "/dl/source.zip"},
+                                               {"name": "Browser2ONVIF-2.1.0-macOS.dmg.sha256", "browser_download_url": b + "/dl/Browser2ONVIF-2.1.0-macOS.dmg.sha256"},
+                                               {"name": "Browser2ONVIF-2.1.0-macOS.dmg", "browser_download_url": dl}]})
+        if p == "/gh/nodmg":
+            return self.reply(200, {"tag_name": "v2.1.0", "body": "x", "html_url": b + "/r", "published_at": "2026-12-20T12:00:00Z", "assets": []})
+        if p == "/gh/nosha":
+            return self.reply(200, {"tag_name": "2.1.0", "body": "x", "html_url": b + "/r", "assets": [{"name": "B2O.dmg", "browser_download_url": dl}]})
+        if p == "/gh/missingsha":   # advertises a checksum asset that then 404s
+            return self.reply(200, {"tag_name": "v2.1.0", "body": "x", "html_url": b + "/r",
+                                    "assets": [{"name": "B2O.dmg", "browser_download_url": dl}, {"name": "B2O.dmg.sha256", "browser_download_url": b + "/nope.sha256"}]})
+        if p == "/gh/list":
+            return self.reply(200, [{"tag_name": "v3.0.0-rc.1", "prerelease": True}, {"tag_name": "v2.1.0", "body": "listed", "html_url": b + "/r"}])
+        if p == "/gh/emptylist":
+            return self.reply(200, [])
+        if p == "/gh/ratelimit":
+            return self.reply(403, {"message": "API rate limit exceeded"})
+        if p == "/dl/Browser2ONVIF-2.1.0-macOS.dmg.sha256":
+            return self.reply(200, f"{PAYLOAD_SHA}  Browser2ONVIF-2.1.0-macOS.dmg\n".encode(), "text/plain")
+        if p == "/bigsha":
+            return self.reply(200, b"a" * 20000, "text/plain")
+        if p == "/huge.json":
+            return self.reply(200, b'{"version": "9.9.9", "release_notes": "' + b"x" * 600000 + b'"}')
+        if p == "/huge-nolen.json":   # no Content-Length: the cap must still hold
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Connection", "close"); self.end_headers()
+            self.wfile.write(b'{"version": "9.9.9", "release_notes": "' + b"x" * 600000 + b'"}')
+            self.close_connection = True
+            return None
+        if p == "/notjson":
+            return self.reply(200, b"<html>hello</html>", "text/html")
+        if p == "/wrongshape":
+            return self.reply(200, {"hello": "world"})
+        if p == "/hang":
+            time.sleep(2.5)
+            return self.reply(200, {"version": "9.9.9"})
+        if p == "/redir-ok":
+            return self.reply(302, b"", extra={"Location": "/updates.json"})
+        if p == "/redir-http":
+            return self.reply(302, b"", extra={"Location": f"http://127.0.0.1:{self.server.server_address[1]}/updates.json"})
+        if p == "/redir-file":
+            return self.reply(302, b"", extra={"Location": "file:///etc/passwd"})
+        if p == "/redir-loop":
+            return self.reply(302, b"", extra={"Location": "/redir-loop"})
+        if p == "/dl/short.dmg":
+            self.send_response(200); self.send_header("Content-Length", "5000"); self.end_headers()
+            self.wfile.write(b"x" * 100); self.wfile.flush(); self.close_connection = True
+            return None
+        if p == "/dl/empty.dmg":
+            return self.reply(200, b"", "application/octet-stream")
+        if p.startswith("/dl/"):
+            return self.reply(200, state["payload"], "application/octet-stream")
+        if p.startswith("/releases/"):
+            return self.reply(200, b"page", "text/html")
+        return self.reply(404, {"message": "Not Found"})
+
+
+def serve(key, crt):
+    srv = QuietServer(("127.0.0.1", 0), Feed)
+    srv.daemon_threads = True
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(crt, key)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"https://127.0.0.1:{srv.server_address[1]}"
+
+
+SRV, BASE = serve(KEY_A, CRT_A)
+SRV_B, BASE_B = serve(KEY_B, CRT_B)   # a server whose cert the app does not trust
+
+
+def check(path, current="2.0.0", **kw):
+    return updater.check_for_update(BASE + path, current, **kw)
+
+
+# ================================================================ versions
+section("version parsing & comparison")
+ok(updater.APP_VERSION == "2.0.0", "APP_VERSION fallback is 2.0.0")
+ok(updater.parse_version("v2.1.0") == (2, 1, 0, ()) and updater.parse_version("2.0.1") == (2, 0, 1, ()), "parse v2.1.0 and 2.0.1")
+ok(updater.parse_version("2.1.0-beta.1") == (2, 1, 0, ("beta", 1)), "parse 2.1.0-beta.1")
+ok(updater.parse_version("2.1") == (2, 1, 0, ()) and updater.parse_version(" V3 ") == (3, 0, 0, ()), "short forms and whitespace/uppercase V")
+ok(updater.parse_version("2.1.0+build5") == (2, 1, 0, ()), "build metadata ignored")
+for bad in ("", "banana", "2.x.1", "v", "2.1.0-", None, "1.2.3.4"):
+    ok(raises(ValueError, updater.parse_version, bad) is not None, f"parse_version rejects {bad!r}")
+n = updater.is_newer_version
+ok(n("2.1.0", "2.0.0") and n("v2.0.1", "2.0.0") and n("3.0.0", "2.9.9") and n("2.10.0", "2.9.0"), "newer: minor/patch/major, numeric not lexical")
+ok(not n("2.0.0", "2.0.0") and not n("1.9.9", "2.0.0") and not n("v2.0.0", "2.0.0"), "not newer: equal, older, v-prefix equal")
+ok(n("2.1.0", "2.1.0-beta.1") and not n("2.1.0-beta.1", "2.1.0"), "prerelease < stable of the same core version")
+ok(n("2.1.0-beta.2", "2.1.0-beta.1") and n("2.1.0-beta.10", "2.1.0-beta.2") and n("2.1.0-rc.1", "2.1.0-beta.9"), "prerelease ordering (numeric, then alphabetic)")
+ok(n("2.1.0-beta.1.1", "2.1.0-beta.1") and n("2.1.0-beta", "2.1.0-1") and not n("2.1.0-alpha", "2.1.0-beta"), "semver identifier rules")
+ok(n("2.1.1-beta.1", "2.1.0") and not n("2.0.9-rc.1", "2.1.0"), "prerelease of a higher core still beats lower stable")
+ok(not n("banana", "2.0.0") and not n("2.1.0", "banana"), "garbage never counts as newer")
+ok(updater.compare_versions("2.1.0", "2.1.0") == 0 and updater.compare_versions("2.1.0-beta.1", "2.1.0-beta.1") == 0, "compare_versions equality")
+
+section("current version from Info.plist")
+plist = os.path.join(TMP, "Info.plist")
+with open(plist, "wb") as f:
+    plistlib.dump({"CFBundleShortVersionString": "2.3.4", "CFBundleVersion": "9"}, f)
+ok(updater.get_current_version(plist) == "2.3.4", "reads CFBundleShortVersionString")
+ok(updater.get_current_version(os.path.join(TMP, "missing.plist")) == "2.0.0", "missing plist falls back to APP_VERSION")
+with open(plist, "wb") as f:
+    f.write(b"not a plist")
+ok(updater.get_current_version(plist) == "2.0.0", "damaged plist falls back to APP_VERSION")
+with open(plist, "wb") as f:
+    plistlib.dump({"CFBundleShortVersionString": "weird"}, f)
+ok(updater.get_current_version(plist) == "2.0.0", "unparseable plist version falls back")
+ok(updater.get_current_version() == "2.0.0", "outside an .app bundle the fallback is used")
+fake_app = os.path.join(TMP, "Fake.app", "Contents", "Resources")
+os.makedirs(fake_app)
+with open(os.path.join(TMP, "Fake.app", "Contents", "Info.plist"), "wb") as f:
+    plistlib.dump({"CFBundleShortVersionString": "7.7.7"}, f)
+real_file = updater.__file__
+updater.__file__ = os.path.join(fake_app, "updater.py")
+ok(updater.get_current_version() == "7.7.7", "auto-detects Contents/Info.plist when running inside an .app")
+updater.__file__ = real_file
+
+# ================================================================ URL safety
+section("HTTPS-only URL validation")
+v = updater.validate_https_url
+ok(v("https://example.com/a.json") == "https://example.com/a.json", "https URL accepted")
+for bad in ("http://example.com/a", "file:///etc/passwd", "ftp://example.com/a", "javascript:alert(1)", "//example.com/a", "example.com/a", "",
+            "https://", "https://user:pw@example.com/a", "https://exa mple.com/", "https://example.com:99999/a", "https://example.com/\nx", "HTTP://EXAMPLE.COM"):
+    ok(raises(updater.UpdateError, v, bad) is not None, f"rejects {bad!r}")
+ok(v("HTTPS://Example.com/x") == "HTTPS://Example.com/x", "scheme check is case-insensitive")
+for host in ("localhost", "127.0.0.1", "10.1.2.3", "192.168.1.9", "172.16.0.1", "169.254.1.1", "[::1]", "0.0.0.0", "2130706433", "0x7f.1", "127.1",
+             "printer.local", "nas.lan", "x.internal", "[::ffff:127.0.0.1]", "[fe80::1]"):
+    ok(updater.is_private_host(host.strip("[]") if host.startswith("[") else host) and raises(updater.UpdateError, v, f"https://{host}/a") is not None,
+       f"private/local host refused: {host}")
+ok(v("https://127.0.0.1/a", allow_private=True) and not updater.is_private_host("github.com") and not updater.is_private_host("8.8.8.8"),
+   "allow_private opt-in; public hosts are not private")
+
+section("redirect handler")
+h = updater._SafeRedirect(False)
+for bad in ("http://example.com/x", "file:///etc/passwd", "https://127.0.0.1/x", "https://localhost/x", "https://192.168.1.5/x", "https://user@example.com/x"):
+    ok(raises(updater.UpdateError, h.redirect_request, urllib.request.Request("https://example.com/"), None, 302, "Found", {}, bad) is not None,
+       f"redirect to {bad} refused")
+req2 = h.redirect_request(urllib.request.Request("https://example.com/"), None, 302, "Found", {}, "https://objects.example.com/x")
+ok(req2 is not None and req2.full_url == "https://objects.example.com/x", "redirect to another public https host allowed")
+ok(updater._SafeRedirect(True).redirect_request(urllib.request.Request("https://127.0.0.1/"), None, 302, "Found", {}, "https://127.0.0.1/y") is not None,
+   "a feed that lives on a private host may redirect within it")
+ok(raises(updater.UpdateError, updater.open_url, "http://example.com/x", True) is not None, "open_url refuses http://")
+ok(raises(updater.UpdateError, updater.open_url, "file:///etc/hosts", True) is not None, "open_url refuses file://")
+opener = updater._opener(False)
+ok(not opener.handle_open.get("http") and not opener.handle_open.get("file") and not opener.handle_open.get("ftp") and opener.handle_open.get("https"),
+   "opener has no http/file/ftp handlers (https only)")
+r = check("/redir-ok")
+ok(r["status"] == "update_available", "same-host https redirect followed on a private (LAN) feed")
+r = check("/redir-http")
+ok(r["status"] == "error", "redirect to http:// is refused: " + r["message"])
+r = check("/redir-file")
+ok(r["status"] == "error", "redirect to file:// is refused: " + r["message"])
+r = check("/redir-loop")
+ok(r["status"] == "error", "redirect loop ends in a friendly error")
+
+# ================================================================ feeds
+section("custom updates.json")
+r = check("/updates.json")
+ok(r["status"] == "update_available" and r["latest_version"] == "2.1.0" and r["current_version"] == "2.0.0", "newer custom feed -> update_available")
+ok(r["published_at"] == "2026-12-20T00:00:00Z" and r["release_page_url"].endswith("/releases/2.1.0") and r["min_macos_version"] == "12.3", "all custom fields extracted")
+ok(r["sha256"] == PAYLOAD_SHA and r["download_url"].endswith(".dmg"), "sha256 normalized to lowercase; download_url kept")
+ok("<script>alert(1)<" + "/script>" in r["release_notes"], "release notes are kept verbatim (escaping is the UI's job via textContent)")
+ok(r["eligible"] is True and r["source"] == "custom" and r["feed_url"] == BASE + "/updates.json", "eligible + source + feed_url reported")
+ok(check("/updates-same.json")["status"] == "up_to_date", "same version (v-prefixed) -> up_to_date")
+ok(check("/updates-older.json")["status"] == "up_to_date", "older feed -> up_to_date")
+ok(check("/updates-beta.json")["status"] == "update_available", "2.1.0-beta.1 offered to 2.0.0")
+ok(check("/updates-beta.json", current="2.1.0")["status"] == "up_to_date", "2.1.0-beta.1 not offered to 2.1.0")
+r = check("/updates-newmac.json")
+ok(r["status"] == "update_available" and r["macos_compatible"] is False and "99.0" in r["message"], "min_macos_version above this Mac is flagged")
+ok(updater.macos_compatible("12.3", "14.5") and not updater.macos_compatible("15.0", "14.5") and updater.macos_compatible("12.3", ""), "macos_compatible comparison (unknown Mac = compatible)")
+r = check("/updates-nodl.json")
+ok(r["status"] == "update_available" and r["download_url"] == "", "feed without a download_url still reports the release")
+ok(check("/updates-badsha.json")["status"] == "error", "invalid sha256 in feed -> error")
+ok(check("/updates-httpdl.json")["status"] == "error", "http:// download_url in feed -> error")
+ok(check("/updates-badver.json")["status"] == "error", "unreadable version -> error")
+ok(check("/wrongshape")["status"] == "error" and check("/notjson")["status"] == "error", "wrong-shape / non-JSON feeds -> error")
+
+section("GitHub Releases API")
+r = check("/gh/latest")
+ok(r["status"] == "update_available" and r["latest_version"] == "2.1.0" and r["source"] == "github", "tag v2.1.0 -> 2.1.0 update_available")
+ok(r["download_url"].endswith("Browser2ONVIF-2.1.0-macOS.dmg") and r["sha256"] == PAYLOAD_SHA, ".dmg asset found; .dmg.sha256 asset fetched and parsed")
+ok(r["release_page_url"].endswith("/releases/tag/v2.1.0") and r["release_notes"].startswith("## Notes") and r["published_at"] == "2026-12-20T12:00:00Z", "html_url, body, published_at extracted")
+r = check("/gh/nodmg")
+ok(r["status"] == "update_available" and r["download_url"] == "" and r["sha256"] is None, "release without a .dmg asset: page only")
+r = check("/gh/nosha")
+ok(r["status"] == "update_available" and r["download_url"] and r["sha256"] is None, "release without a checksum asset: unverified download")
+r = check("/gh/missingsha")
+ok(r["status"] == "error" and "No public releases" not in r["message"], "advertised checksum asset that 404s is an error, not 'no releases': " + r["message"])
+ok(check("/gh/missingsha")["status"] == "error", "advertised checksum asset that cannot be fetched -> error (never silently unverified)")
+r = check("/gh/list")
+ok(r["status"] == "update_available" and r["latest_version"] == "2.1.0" and r["release_notes"] == "listed", "a /releases list skips prereleases")
+ok(check("/gh/emptylist")["status"] == "no_releases", "empty release list -> no_releases")
+r = check("/gh/ratelimit")
+ok(r["status"] == "error" and "limiting" in r["message"], "rate limit -> friendly message")
+section("private repo / nothing published (404)")
+r = check("/gh/404")
+ok(r["status"] == "no_releases" and "No public releases published yet" in r["message"], "404 -> 'No public releases published yet'")
+ok("404" not in r["message"] and "Traceback" not in r["message"] and "HTTP" not in r["message"], "no scary error text")
+ok(updater.DEFAULT_FEED_URL == "https://api.github.com/repos/funnelcloudservices/browser2onvif/releases/latest", "default feed is the repo's GitHub Releases API")
+real_get = updater.fetch_json
+updater.fetch_json = lambda url, allow_private=False: (_ for _ in ()).throw(updater.NoReleasesError(updater.NO_RELEASES_MESSAGE))
+r = updater.check_for_update("", "2.0.0")
+ok(r["status"] == "no_releases" and r["feed_url"] == updater.DEFAULT_FEED_URL, "empty feed setting uses the default feed (private repo -> friendly message)")
+updater.fetch_json = real_get
+
+section("network hardening")
+ok(updater.MAX_FEED_BYTES == 512 * 1024 and updater.MAX_SHA_BYTES == 16 * 1024 and updater.NETWORK_TIMEOUT == 10, "limits: 512 KB feed, 16 KB checksum, 10 s timeout")
+r = check("/huge.json")
+ok(r["status"] == "error" and "larger" in r["message"], "feed over 512 KB refused (Content-Length)")
+r = check("/huge-nolen.json")
+ok(r["status"] == "error" and "larger" in r["message"], "feed over 512 KB refused (no Content-Length)")
+ok(raises(updater.UpdateError, updater.fetch_sha256, BASE + "/bigsha", True) is not None, "checksum file over 16 KB refused")
+ok(updater.fetch_sha256(BASE + "/dl/Browser2ONVIF-2.1.0-macOS.dmg.sha256", True) == PAYLOAD_SHA, "checksum file parsed ('<hex>  name' format)")
+state["seen_ua"].clear()
+check("/updates.json")
+ok(state["seen_ua"] and state["seen_ua"][0] == "Browser2ONVIF/2.0.0 (macOS)", "User-Agent: Browser2ONVIF/<version> (macOS) -> " + str(state["seen_ua"][:1]))
+real_timeout = updater.NETWORK_TIMEOUT
+updater.NETWORK_TIMEOUT = 0.6
+t0 = time.time(); r = check("/hang"); took = time.time() - t0
+updater.NETWORK_TIMEOUT = real_timeout
+ok(r["status"] == "error" and took < 2.2, f"slow server times out quickly ({took:.1f}s): {r['message']}")
+r = updater.check_for_update(BASE_B + "/updates.json", "2.0.0")
+ok(r["status"] == "error" and "certificate" in r["message"].lower(), "untrusted TLS certificate is rejected: " + r["message"])
+dead = socket.socket(); dead.bind(("127.0.0.1", 0)); dport = dead.getsockname()[1]; dead.close()
+r = updater.check_for_update(f"https://127.0.0.1:{dport}/x.json", "2.0.0")
+ok(r["status"] == "error" and "Could not reach" in r["message"], "connection refused -> friendly offline message")
+ok(updater.check_for_update("http://example.com/updates.json", "2.0.0")["status"] == "error", "http:// feed URL refused outright")
+ok(updater.check_for_update("file:///etc/passwd", "2.0.0")["status"] == "error", "file:// feed URL refused outright")
+ok("Traceback" not in updater.check_for_update("https://", "2.0.0")["message"], "garbage URL gives a clean error")
+
+# ================================================================ licence hook
+section("1-year updates licence hook")
+e = updater.is_eligible_for_update
+ok(e("2026-12-20T00:00:00Z") is True and e("2026-12-20T00:00:00Z", None) is True and e("anything", "") is True, "no updates_until -> always eligible")
+ok(e("2026-12-20T00:00:00Z", "2027-01-01") is True, "published before updates_until -> eligible")
+ok(e("2027-01-02T00:00:00Z", "2027-01-01") is False, "published after updates_until -> not eligible")
+ok(e("2027-01-01T20:00:00Z", "2027-01-01") is True, "a bare updates_until date covers that whole day")
+ok(e("2027-01-01T20:00:00Z", "2027-01-01T10:00:00Z") is False, "full timestamps compare precisely")
+ok(e("2027-01-01T10:00:00+00:00", "2027-01-01T10:00:00Z") is True, "equal instant is eligible; +00:00 offsets parsed")
+ok(e("2027-01-01", "2026-12-31") is False and e("2026-12-31", "2026-12-31") is True, "plain-date published_at")
+ok(e("", "2027-01-01") is True and e("garbage", "2027-01-01") is True, "unreadable published_at never locks anyone out")
+r = check("/updates-mac.json", updates_until="2027-01-01")
+ok(r["status"] == "update_available" and r["eligible"] is False and "update period" in r["message"], "check_for_update reports eligible=False")
+ok(check("/updates.json", updates_until="2027-01-01")["eligible"] is True, "check_for_update eligible=True within the window")
+
+# ================================================================ settings + throttle
+section("settings & daily throttle")
+cfg = {"cameras": [{"id": "x", "name": "Cam", "url": "https://a"}], "start_on_open": True}
+s0 = updater.settings_from_config(cfg)
+ok(s0 == {"auto_check_updates": True, "last_update_check": 0.0, "skipped_version": "", "update_feed_url": ""}, "defaults: auto on, never checked, nothing skipped, no custom feed")
+vals = updater.clean_settings({"auto_check_updates": False, "skipped_version": "v2.1.0", "update_feed_url": " https://example.com/u.json ", "cameras": [], "ip": "1.1.1.1"})
+ok(vals == {"auto_check_updates": False, "skipped_version": "2.1.0", "update_feed_url": "https://example.com/u.json"}, "clean_settings normalizes and ignores unrelated keys")
+for bad in ({"auto_check_updates": "yes"}, {"update_feed_url": "http://example.com/u.json"}, {"update_feed_url": "file:///x"}, {"skipped_version": "banana"}, {"update_feed_url": "https://u:p@example.com/"}):
+    ok(raises(ValueError, updater.clean_settings, bad) is not None, f"clean_settings rejects {bad}")
+before = json.dumps(cfg["cameras"])
+updater.apply_settings(cfg, {**vals, "last_update_check": 1234.5})
+ok(cfg["auto_check_updates"] is False and cfg["skipped_version"] == "2.1.0" and cfg["last_update_check"] == 1234.5 and json.dumps(cfg["cameras"]) == before and cfg["start_on_open"] is True,
+   "apply_settings only touches the four update keys")
+sa = updater.should_auto_check
+NOW = 1_800_000_000.0
+ok(sa({}, NOW) is True and sa({"auto_check_updates": True, "last_update_check": 0}, NOW) is True, "never checked -> due")
+ok(sa({"last_update_check": NOW - 3600}, NOW) is False, "1 hour ago -> not due")
+ok(sa({"last_update_check": NOW - 86399}, NOW) is False and sa({"last_update_check": NOW - 86400}, NOW) is True, "exactly 24 h -> due, one second less -> not")
+ok(sa({"auto_check_updates": False, "last_update_check": 0}, NOW) is False, "auto_check_updates off -> never due")
+ok(sa({"last_update_check": NOW - 100}, NOW, interval_seconds=60) is True, "custom interval honoured")
+ok(sa({"last_update_check": NOW + 9999}, NOW) is True, "a last-check time in the future (clock change) does not block checks forever")
+ok(sa({"last_update_check": "garbage"}, NOW) is True, "garbage last_update_check treated as never")
+ok(sa({"last_update_check": time.time() - 100}) is False, "now defaults to the real clock")
+
+# ================================================================ download + verify
+section("download & SHA-256 verification")
+dest = os.path.join(TMP, "dl1")
+progress = []
+info = updater.download_and_verify_update(BASE + "/dl/Browser2ONVIF-2.1.0-macOS.dmg", PAYLOAD_SHA.upper(), dest, lambda d, t: progress.append((d, t)), allow_private=True)
+ok(info["verified"] is True and info["sha256"] == PAYLOAD_SHA and info["size"] == len(PAYLOAD), "verified download returns {path, sha256, verified, size}")
+ok(info["path"] == os.path.join(dest, "Browser2ONVIF-2.1.0-macOS.dmg") and open(info["path"], "rb").read() == PAYLOAD, "file renamed into place with the right bytes")
+ok(not any(f.endswith(".part") for f in os.listdir(dest)), "no .part file left behind")
+ok(len(progress) > 3 and progress[0][0] == 0 and progress[-1] == (len(PAYLOAD), len(PAYLOAD)) and [p[0] for p in progress] == sorted(p[0] for p in progress), "progress callback: bytes/total, monotonic, ends at 100%")
+ok(oct(os.stat(info["path"]).st_mode & 0o777) in ("0o600", "0o644"), "downloaded file is not world-writable")
+# mismatch
+dest2 = os.path.join(TMP, "dl2")
+err = raises(updater.VerificationError, updater.download_and_verify_update, BASE + "/dl/Bad-2.1.0.dmg", "0" * 64, dest2, None, allow_private=True)
+ok(err is not None and "does not match" in str(err), "mismatch raises VerificationError with a clear message")
+ok(os.listdir(dest2) == [], "mismatch: .part deleted and no .dmg created")
+ok(isinstance(err, updater.UpdateError), "VerificationError is an UpdateError")
+# no checksum
+info = updater.download_and_verify_update(BASE + "/dl/NoSum.dmg", None, dest2, allow_private=True)
+ok(info["verified"] is False and info["sha256"] == PAYLOAD_SHA and os.path.isfile(info["path"]), "no expected checksum -> downloaded, verified=False, sha still reported")
+# bad expected sha
+ok(raises(updater.UpdateError, updater.download_and_verify_update, BASE + "/dl/X.dmg", "zzz", dest2, None, allow_private=True) is not None and "X.dmg" not in os.listdir(dest2), "malformed expected sha refused before downloading")
+# filename sanitising
+ok(updater.sanitize_filename("https://h/a/b/../Evil%20Name;rm -rf.dmg") == "Evil_Name_rm_-rf.dmg", "sanitize: spaces, ;, traversal -> safe name: " + updater.sanitize_filename("https://h/a/b/../Evil%20Name;rm -rf.dmg"))
+ok(updater.sanitize_filename("https://h/dl/") == "Browser2ONVIF-update.dmg" and updater.sanitize_filename("https://h/x/app.pkg") == "app.pkg.dmg" and updater.sanitize_filename("https://h/..%2F..%2Fetc%2Fpasswd") == "passwd.dmg", "sanitize: fallback name, forced .dmg, no path components")
+ok(updater.sanitize_filename("https://h/.hidden.DMG") == "hidden.dmg" and updater.sanitize_filename("https://h/a.dmg?x=1#f") == "a.dmg", "sanitize: no leading dot, query/fragment dropped")
+info = updater.download_and_verify_update(BASE + "/dl/..%2F..%2Fescape.dmg", None, dest2, allow_private=True)
+ok(os.path.dirname(info["path"]) == dest2 and os.path.basename(info["path"]) == "escape.dmg", "path-traversal in the URL cannot escape dest_dir")
+# truncated / empty / oversize
+ok(raises(updater.UpdateError, updater.download_and_verify_update, BASE + "/dl/short.dmg", None, dest2, None, allow_private=True) is not None and not [f for f in os.listdir(dest2) if "short" in f], "truncated download fails and leaves nothing")
+ok(raises(updater.UpdateError, updater.download_and_verify_update, BASE + "/dl/empty.dmg", None, dest2, None, allow_private=True) is not None and not [f for f in os.listdir(dest2) if "empty" in f], "empty download refused")
+ok(raises(updater.UpdateError, updater.download_and_verify_update, BASE + "/dl/big.dmg", None, dest2, None, max_bytes=1000, allow_private=True) is not None and not [f for f in os.listdir(dest2) if "big" in f], "oversize download refused (cap) and cleaned up")
+# stale .part symlink is never followed
+victim = os.path.join(TMP, "victim.txt"); open(victim, "w").write("keep me")
+os.symlink(victim, os.path.join(dest2, "linked.dmg.part"))
+updater.download_and_verify_update(BASE + "/dl/linked.dmg", None, dest2, allow_private=True)
+ok(open(victim).read() == "keep me", "a pre-planted .part symlink is replaced, never written through")
+# https only / private refused for downloads
+ok(raises(updater.UpdateError, updater.download_and_verify_update, "http://example.com/a.dmg", None, dest2) is not None, "download over http:// refused")
+ok(raises(updater.UpdateError, updater.download_and_verify_update, BASE + "/dl/a.dmg", None, dest2) is not None, "download from a private/local host refused when the feed is public (allow_private=False)")
+# default destination
+os.makedirs(os.path.join(TMP, "Downloads"), exist_ok=True)
+ok(updater.default_download_dir() == os.path.join(TMP, "Downloads"), "default destination is ~/Downloads")
+
+# ================================================================ HTTP API
+section("/api/updates/* endpoints")
+from http.server import ThreadingHTTPServer  # noqa: E402
+
+
+class FakeRuntime:
+    def __init__(self, spec, log):
+        self.state = "stopped"
+
+
+camera.CameraRuntime = FakeRuntime
+netutil.primary_interface = lambda: ("en0", "192.168.1.10")
+opened = []
+ui_server.Controller._launch_open = staticmethod(lambda target: opened.append(target))
+ctl = ui_server.Controller()
+ctl.add_camera({"name": "Weather Radar", "url": "https://radar.example.com"})
+CAMS_BEFORE = json.dumps(json.load(open(app_core.config_path()))["cameras"], sort_keys=True)
+httpd = ThreadingHTTPServer(("127.0.0.1", 0), ui_server.Handler)
+httpd.daemon_threads = True
+ui_server.Handler.controller, ui_server.Handler.token, ui_server.Handler.httpd = ctl, "tok", httpd
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+API = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+def api(method, path, body=None, auth=True, headers=None):
+    rq = urllib.request.Request(API + path, method=method, data=None if body is None else json.dumps(body).encode())
+    if auth:
+        rq.add_header("X-Auth-Token", "tok")
+    if body is not None:
+        rq.add_header("Content-Type", "application/json")
+    for k, v in (headers or {}).items():
+        rq.add_header(k, v)
+    try:
+        with urllib.request.urlopen(rq, timeout=15) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as error:
+        raw = error.read()
+        try:
+            return error.code, json.loads(raw or b"{}")
+        except ValueError:
+            return error.code, {}
+
+
+routes = [("GET", "/api/updates/status"), ("POST", "/api/updates/check"), ("POST", "/api/updates/settings"), ("POST", "/api/updates/download"), ("POST", "/api/updates/open")]
+for method, path in routes:
+    ok(api(method, path, {} if method == "POST" else None, auth=False)[0] == 401, f"{method} {path} needs the token")
+    ok(api(method, path, {} if method == "POST" else None, headers={"Origin": "http://evil.example"})[0] == 403, f"{method} {path} refuses a foreign Origin")
+    ok(api(method, path, {} if method == "POST" else None, headers={"Host": "evil.example:80"})[0] == 403, f"{method} {path} refuses a foreign Host (DNS rebinding)")
+code, st = api("GET", "/api/updates/status")
+ok(code == 200 and st["current_version"] == "2.0.0" and st["auto_check_updates"] is True and st["last_update_check"] == 0 and st["skipped_version"] == "" and st["update_feed_url"] == "", "status: version + defaults")
+ok(st["latest"] is None and st["download"] == {"state": "idle"}, "status: nothing cached, download idle")
+ok(api("POST", "/api/updates/download", {})[0] == 409, "download before any check -> 409")
+ok(api("POST", "/api/updates/open", {"target": "dmg"})[0] == 409, "open dmg before any download -> 409")
+ok(api("POST", "/api/updates/open", {"target": "bogus"})[0] == 400, "open with an unknown target -> 400")
+for bad in ({"update_feed_url": "http://example.com/u.json"}, {"update_feed_url": "file:///x"}, {"auto_check_updates": "yes"}, {"skipped_version": "x"}):
+    ok(api("POST", "/api/updates/settings", bad)[0] == 400, f"settings rejects {bad}")
+code, st = api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/updates.json", "auto_check_updates": False})
+ok(code == 200 and st["update_feed_url"] == BASE + "/updates.json" and st["auto_check_updates"] is False, "settings saved and echoed")
+saved = json.load(open(app_core.config_path()))
+ok(saved["update_feed_url"] == BASE + "/updates.json" and saved["auto_check_updates"] is False, "settings persisted as top-level keys in the settings file")
+api("POST", "/api/updates/settings", {"auto_check_updates": True})
+t0 = time.time()
+code, res = api("POST", "/api/updates/check")
+ok(code == 200 and res["status"] == "update_available" and res["latest_version"] == "2.1.0" and res["skipped"] is False, "POST check -> update_available (live HTTPS feed)")
+saved = json.load(open(app_core.config_path()))
+ok(t0 - 2 <= saved["last_update_check"] <= time.time() + 2, "check stamps last_update_check")
+ok(json.dumps(saved["cameras"], sort_keys=True) == CAMS_BEFORE and set(saved) <= {"cameras", "start_on_open", "open_at_login", "update_feed_url", "auto_check_updates", "last_update_check", "skipped_version"},
+   "camera entries untouched; only update keys added to the settings file: " + str(sorted(saved)))
+code, st = api("GET", "/api/updates/status")
+ok(st["latest"]["status"] == "update_available" and st["latest"]["latest_version"] == "2.1.0" and st["last_update_check"] == saved["last_update_check"], "status returns the cached result")
+ok(ctl.auto_check_updates() is None, "auto-check is throttled right after a check (24 h)")
+# skip
+code, st = api("POST", "/api/updates/settings", {"skipped_version": "v2.1.0"})
+ok(code == 200 and st["skipped_version"] == "2.1.0" and st["latest"]["skipped"] is True, "skip version saved; cached result flagged skipped")
+code, res = api("POST", "/api/updates/check")
+ok(res["status"] == "update_available" and res["skipped"] is True, "a skipped version is still reported but flagged skipped")
+api("POST", "/api/updates/settings", {"skipped_version": ""})
+ok(api("GET", "/api/updates/status")[1]["latest"]["skipped"] is False, "clearing skipped_version un-skips")
+# download -> verified
+code, d = api("POST", "/api/updates/download", {})
+ok(code == 200 and d["state"] in ("downloading", "done"), "POST download starts a background download")
+for _ in range(100):
+    st = api("GET", "/api/updates/status")[1]
+    if st["download"]["state"] != "downloading":
+        break
+    time.sleep(0.1)
+dl = st["download"]
+ok(dl["state"] == "done" and dl["verified"] is True and dl["sha256"] == PAYLOAD_SHA and dl["percent"] == 100, "download finished and SHA-256 verified")
+DL_PATH = os.path.join(TMP, "Downloads", "Browser2ONVIF-2.1.0-macOS.dmg")
+ok(dl["path"] == DL_PATH and open(DL_PATH, "rb").read() == PAYLOAD, "saved into ~/Downloads")
+ok(api("POST", "/api/updates/download", {})[1]["state"] == "done", "download again returns the finished state (no re-download)")
+# open
+code, res = api("POST", "/api/updates/open", {"target": "dmg"})
+ok(code == 200 and opened == [DL_PATH] and res["verified"] is True, "open dmg launches exactly the verified file")
+ok(api("POST", "/api/updates/open", {"target": "dmg", "path": "/etc/passwd"})[0] == 400, "open refuses a path that is not the downloaded file")
+ok(api("POST", "/api/updates/open", {"target": "dmg", "path": DL_PATH})[0] == 200, "open accepts the matching path")
+n_opened = len(opened)
+with open(DL_PATH, "ab") as f:
+    f.write(b"tampered")
+code, res = api("POST", "/api/updates/open", {"target": "dmg"})
+ok(code == 409 and len(opened) == n_opened and "changed" in res["error"], "a file modified after verification is refused")
+os.unlink(DL_PATH)
+ok(api("POST", "/api/updates/open", {"target": "dmg"})[0] == 409, "a deleted file is refused")
+real_dl_state = dict(ctl.update_download)
+os.makedirs(os.path.join(TMP, "elsewhere"), exist_ok=True)
+other = os.path.join(TMP, "elsewhere", "x.dmg"); open(other, "wb").write(b"x")
+ctl.update_download = {**real_dl_state, "path": other, "sha256": hashlib.sha256(b"x").hexdigest()}
+ok(api("POST", "/api/updates/open", {"target": "dmg"})[0] == 409, "a .dmg outside ~/Downloads is refused")
+os.symlink(other, os.path.join(TMP, "Downloads", "link.dmg"))
+ctl.update_download = {**real_dl_state, "path": os.path.join(TMP, "Downloads", "link.dmg"), "sha256": hashlib.sha256(b"x").hexdigest()}
+ok(api("POST", "/api/updates/open", {"target": "dmg"})[0] == 409, "a symlink in ~/Downloads is refused")
+ctl.update_download = {**real_dl_state, "path": os.path.join(TMP, "Downloads", "notes.txt")}
+open(os.path.join(TMP, "Downloads", "notes.txt"), "w").write("x")
+ok(api("POST", "/api/updates/open", {"target": "dmg"})[0] == 409, "a non-.dmg file is refused")
+ctl.update_download = {"state": "idle"}
+ok(len(opened) == n_opened, "none of the refused opens launched anything")
+code, res = api("POST", "/api/updates/open", {"target": "release_page"})
+ok(code == 200 and opened[-1] == BASE + "/releases/2.1.0", "open release_page opens the https release page from the check")
+ctl.update_result = {**ctl.update_result, "release_page_url": "http://evil.example/x"}
+ok(api("POST", "/api/updates/open", {"target": "release_page"})[0] == 409 and opened[-1] == BASE + "/releases/2.1.0", "a non-https release page is never opened")
+ctl.update_result = {**ctl.update_result, "release_page_url": ""}
+ok(api("POST", "/api/updates/open", {"target": "release_page"})[0] == 409, "no release page -> 409")
+ok(api("POST", "/api/updates/open", {"target": "release_page", "url": "https://evil.example"})[0] == 409 and "evil.example" not in " ".join(opened), "request-supplied URLs are ignored")
+# download failure paths
+api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/updates-wrongsha.json"})
+api("POST", "/api/updates/check")
+api("POST", "/api/updates/download", {})
+for _ in range(100):
+    st = api("GET", "/api/updates/status")[1]
+    if st["download"]["state"] != "downloading":
+        break
+    time.sleep(0.1)
+ok(st["download"]["state"] == "error" and st["download"].get("verification_failed") is True and "does not match" in st["download"]["message"], "checksum mismatch via the API -> error state with a clear message")
+ok(not any(f.endswith(".part") or f == "Browser2ONVIF-2.1.0-macOS.dmg" for f in os.listdir(os.path.join(TMP, "Downloads"))), "mismatch leaves no .part and no .dmg in ~/Downloads")
+ok(api("POST", "/api/updates/open", {"target": "dmg"})[0] == 409, "a failed download cannot be opened")
+api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/updates-nosha.json"})
+api("POST", "/api/updates/check")
+api("POST", "/api/updates/download", {})
+for _ in range(100):
+    st = api("GET", "/api/updates/status")[1]
+    if st["download"]["state"] != "downloading":
+        break
+    time.sleep(0.1)
+ok(st["download"]["state"] == "done" and st["download"]["verified"] is False, "feed without a checksum: downloads, flagged unverified")
+os.unlink(os.path.join(TMP, "Downloads", "Browser2ONVIF-2.1.0-macOS.dmg"))
+ctl.update_download = {"state": "idle"}
+api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/updates-newmac.json"})
+api("POST", "/api/updates/check")
+ok(api("POST", "/api/updates/download", {})[0] == 409, "download refused when the release needs a newer macOS")
+api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/updates-nodl.json"})
+api("POST", "/api/updates/check")
+ok(api("POST", "/api/updates/download", {})[0] == 409, "download refused when the release has no installer")
+ctl.config["updates_until"] = "2026-01-01"
+api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/updates.json"})
+res = api("POST", "/api/updates/check")[1]
+ok(res["eligible"] is False and api("POST", "/api/updates/download", {})[0] == 409, "licence hook: ineligible release cannot be downloaded")
+del ctl.config["updates_until"]
+# no releases / errors
+api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/gh/404"})
+code, res = api("POST", "/api/updates/check")
+ok(code == 200 and res["status"] == "no_releases" and "No public releases published yet" in res["message"], "404 feed -> no_releases with the friendly message (HTTP 200)")
+before_stamp = json.load(open(app_core.config_path()))["last_update_check"]
+api("POST", "/api/updates/settings", {"update_feed_url": f"https://127.0.0.1:{dport}/nothing"})
+code, res = api("POST", "/api/updates/check")
+ok(code == 200 and res["status"] == "error" and res["message"], "unreachable feed -> status error (HTTP 200, clean message)")
+ok(json.load(open(app_core.config_path()))["last_update_check"] == before_stamp, "a failed check does not use up the day (offline Macs retry later)")
+api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/updates-same.json"})
+ok(api("POST", "/api/updates/check")[1]["status"] == "up_to_date", "up_to_date via the API")
+ok(api("POST", "/api/updates/settings", {"update_feed_url": ""})[1]["update_feed_url"] == "" and api("GET", "/api/updates/status")[1]["latest"] is None, "clearing the custom feed URL resets to default and drops the stale result")
+
+section("background auto-check")
+api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/updates.json", "auto_check_updates": True})
+ctl.config["last_update_check"] = 0; ctl.save()
+stop = threading.Event()
+th = threading.Thread(target=ctl.update_loop, args=(stop, 0.0, 3600.0), daemon=True)
+t0 = time.time(); th.start()
+for _ in range(100):
+    if ctl.update_result and ctl.update_result["status"] == "update_available" and ctl.update_result["checked_at"] >= t0:
+        break
+    time.sleep(0.1)
+ok(ctl.update_result and ctl.update_result["status"] == "update_available" and ctl.update_result["checked_at"] >= t0, "update_loop performs the due check in the background")
+stop.set(); th.join(3)
+ok(not th.is_alive(), "update_loop exits when stopped")
+api("POST", "/api/updates/settings", {"auto_check_updates": False})
+ctl.config["last_update_check"] = 0
+ctl.update_result = None
+ok(ctl.auto_check_updates() is None and ctl.update_result is None, "auto-check disabled -> nothing happens")
+api("POST", "/api/updates/settings", {"auto_check_updates": True})
+ctl.config["last_update_check"] = time.time() - 90000
+ok(ctl.auto_check_updates()["status"] == "update_available", "auto-check runs when 25 h have passed")
+real_check = updater.check_for_update
+updater.check_for_update = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+stop = threading.Event(); ctl.config["last_update_check"] = 0
+th = threading.Thread(target=ctl.update_loop, args=(stop, 0.0, 3600.0), daemon=True); th.start(); time.sleep(0.5)
+ok(th.is_alive(), "update_loop survives an unexpected exception")
+stop.set(); th.join(3); updater.check_for_update = real_check
+src = open(os.path.join(ROOT, "ui_server.py")).read()
+ok("target=controller.update_loop" in src and "daemon=True" in src.split("target=controller.update_loop")[1].split("\n")[0], "main() starts the update loop as a daemon thread (never blocks startup)")
+httpd.shutdown()
+
+# ================================================================ static: native menu, UI, build
+section("macOS menu, UI and build wiring")
+mm = open(os.path.join(ROOT, "macos_shell", "main.m"), encoding="utf-8").read()
+lines = mm.splitlines()
+about = next(i for i, l in enumerate(lines) if '@"About Browser2ONVIF"' in l)
+ok('Check for Updates' in lines[about + 1] and "@selector(checkForUpdates:)" in lines[about + 1] and ".target = self" in lines[about + 1], "main.m: 'Check for Updates…' sits directly below About Browser2ONVIF")
+ok("- (void)checkForUpdates:(id)sender" in mm and "window.triggerCheckForUpdates && window.triggerCheckForUpdates()" in mm and "evaluateJavaScript" in mm, "main.m: handler evaluates window.triggerCheckForUpdates in the WKWebView")
+ok(lines[about + 1].count("Check for Updates") == 1 and mm.count("checkForUpdates:") == 2, "main.m: exactly one menu item (selector) and one implementation")
+body = mm.split("- (void)checkForUpdates:(id)sender {")[1].split("\n}\n")[0]
+ok("completionHandler:nil" in body and "showMainWindow" in body, "main.m: handler brings the window forward and passes a nil completion handler")
+added = lines[about + 1] + body
+ok(all(added.count(o) == added.count(c) for o, c in ("{}", "[]", "()")) or added.count("{") == added.count("}") + 1, "main.m: the added Objective-C is bracket-balanced")
+sh = open(os.path.join(ROOT, "build_app.sh")).read()
+pyfiles = re.search(r"PY_FILES=\(([^)]*)\)", sh).group(1).split()
+ok("updater.py" in pyfiles and "ui_server.py" in pyfiles and subprocess.run(["bash", "-n", os.path.join(ROOT, "build_app.sh")]).returncode == 0, "build_app.sh bundles updater.py (and still passes bash -n)")
+ok(all(os.path.isfile(os.path.join(ROOT, f)) for f in pyfiles), "every PY_FILES entry exists")
+html = open(os.path.join(ROOT, "ui", "index.html"), encoding="utf-8").read()
+js = open(os.path.join(ROOT, "ui", "app.js"), encoding="utf-8").read()
+css = open(os.path.join(ROOT, "ui", "styles.css"), encoding="utf-8").read()
+for ident in ("updCheck", "autoCheckUpdates", "updFeedUrl", "updFeedDetails", "updVersion", "updLastChecked", "updStatus", "updateBanner", "updateModal", "updateNotes",
+              "updateDownload", "updateOpen", "updatePage", "updateSkip", "updateProgressBar", "updateVerified", "updVersions"):
+    ok(f'id="{ident}"' in html, f"index.html has #{ident}")
+ok("Software Updates" in html and "Check automatically every day" in html and "Custom Update Feed URL (HTTPS)" in html and "<details" in html, "Settings -> Software Updates card text, collapsible feed URL")
+ok("Download &amp; Verify (.dmg)" in html and "Skip This Version" in html and "Open Downloaded DMG" in html and "View Release Page" in html, "modal buttons present")
+ok("window.triggerCheckForUpdates = function" in js, "app.js exposes window.triggerCheckForUpdates")
+upd_js = js.split("// ---------- software updates ----------")[1].split("// ---------- state sync ----------")[0]
+ok(len(upd_js) > 3000 and not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function", upd_js), "update UI code never uses innerHTML / insertAdjacentHTML / eval")
+ok("$('#updateNotes').textContent" in upd_js and "$('#updVersions').textContent = vlabel(l.current_version) + ' \\u2192 '" in upd_js, "release notes and the v2.0.0 -> v2.1.0 line are set with textContent")
+ok("/api/updates/status" in js and "/api/updates/check" in js and "/api/updates/settings" in js and "/api/updates/download" in js and "/api/updates/open" in js, "app.js calls all five /api/updates routes")
+ok(".update-banner" in css and ".update-card" in css and ".progress-bar" in css, "styles.css: update styles added")
+upd_css = css.split("/* ---------- Software updates ---------- */")[1]
+ok(not re.search(r":\s*#[0-9a-fA-F]{3,8}\b", upd_css), "update styles use theme variables only (work in dark and light)")
+ok(subprocess.run(["node", "--check", os.path.join(ROOT, "ui", "app.js")], capture_output=True).returncode == 0 if subprocess.run(["which", "node"], capture_output=True).returncode == 0 else True, "app.js passes node --check")
+
+print(f"\n{sum(results)}/{len(results)} passed")
+sys.exit(0 if all(results) else 1)

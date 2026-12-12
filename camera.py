@@ -1,0 +1,1064 @@
+"""One camera source published as an ONVIF camera.
+
+Sources: a webpage rendered by Chrome (default, unchanged), or a Mac app window / display captured by
+the native ScreenCaptureKit helper `b2o-screencap`. Every source feeds the same JPEG -> ffmpeg ->
+RTSP/ONVIF pipeline.
+"""
+
+import base64
+import functools
+import os
+import platform
+import signal
+import struct
+import sys
+import subprocess
+import threading
+import time
+import urllib.parse
+import zlib
+
+import cdp
+import netutil
+import onvif_server
+import platform_compat
+import rtsp_server
+
+WIDTH = 1280
+HEIGHT = 720
+FPS = 10  # webpage cameras (unchanged)
+SCREENSHOT_TIMEOUT = 0.3  # seconds to wait for Chrome's screenshot reply before moving on
+MAX_URL_LENGTH = 2048
+
+SOURCE_TYPES = ("webpage", "window", "display")
+SCREEN_FPS_DEFAULT = 15
+SCREEN_FPS_MIN = 5
+SCREEN_FPS_MAX = 30
+SCREEN_JPEG_QUALITY = "0.75"
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+HELPER_NAME = "b2o-screencap"
+_SHUTDOWN_LOCK = threading.Lock()
+HELPER_EXIT = {
+    2: "the capture helper rejected its options",
+    3: "the window or display is not available (closed, minimized away, or unplugged)",
+    4: "Screen Recording permission is not granted. Allow Browser2ONVIF in System Settings > Privacy & Security > Screen Recording, then reopen the app",
+    5: "Mac window and display cameras need macOS 12.3 or later",
+    6: "screen capture failed",
+}
+
+
+def validate_page_url(value):
+    """Return a safe http(s) URL for a webpage camera, or raise ValueError.
+
+    Accepts a bare host ("example.com/live") and prefixes https://. Rejects every other
+    scheme (file:, chrome:, javascript:, data: ...), anything that could be read as a
+    Chrome command-line switch, and control characters.
+    """
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError("Enter the web page address.")
+    if len(text) > MAX_URL_LENGTH:
+        raise ValueError("That web page address is too long.")
+    if text.startswith("-"):
+        raise ValueError("A web page address cannot start with a dash.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("A web page address cannot contain control characters.")
+    if "://" not in text:
+        text = "https://" + text
+    try:
+        parts = urllib.parse.urlsplit(text)
+        parts.port  # noqa: B018 - raises ValueError for a bad port
+    except ValueError:
+        raise ValueError("That is not a valid web page address.") from None
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError("Only http:// and https:// web pages can be used.")
+    if not parts.hostname:
+        raise ValueError("That web page address has no host name.")
+    return text
+
+
+def source_type(spec):
+    """Cameras saved before screen capture existed have no source_type: they are webpages."""
+    value = spec.get("source_type") or "webpage"
+    return value if value in SOURCE_TYPES else "webpage"
+
+
+def screen_fps(spec):
+    try:
+        value = int(spec.get("fps") or SCREEN_FPS_DEFAULT)
+    except (TypeError, ValueError):
+        value = SCREEN_FPS_DEFAULT
+    return max(SCREEN_FPS_MIN, min(SCREEN_FPS_MAX, value))
+
+
+def screencap_path():
+    """The bundled ScreenCaptureKit helper (Contents/Resources/b2o-screencap), or None.
+
+    Windows: ffmpeg itself captures displays (ddagrab / gdigrab) and windows (gdigrab), so it is the helper.
+    """
+    if platform_compat.is_windows() and not os.environ.get("BROWSER2ONVIF_SCREENCAP"):
+        return ffmpeg_path()
+    override = os.environ.get("BROWSER2ONVIF_SCREENCAP")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (override, os.path.join(here, HELPER_NAME), os.path.join(here, "macos_shell", HELPER_NAME)):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def screencap_supported():
+    """(ok, reason). ScreenCaptureKit needs macOS 12.3+; a test override skips the OS check."""
+    if os.environ.get("BROWSER2ONVIF_SCREENCAP"):
+        return True, ""
+    if platform_compat.is_windows():
+        return (True, "") if ffmpeg_path() else (False, "The bundled ffmpeg.exe is missing, so window and display capture is not available.")
+    if sys.platform != "darwin":
+        return False, "Mac window and display cameras only work on macOS."
+    try:
+        parts = [int(x) for x in (platform.mac_ver()[0] or "0").split(".")[:2]]
+    except ValueError:
+        parts = [0]
+    while len(parts) < 2:
+        parts.append(0)
+    if tuple(parts) < (12, 3):
+        return False, HELPER_EXIT[5] + "."
+    return True, ""
+
+
+def screencap_command(helper, spec, fps):
+    kind = source_type(spec)
+    common = ["--fps", str(fps), "--width", str(WIDTH), "--height", str(HEIGHT),
+              "--quality", SCREEN_JPEG_QUALITY, "--exit-on-stdin-eof"]
+    if kind == "display":
+        return [helper, "--capture-display", str(int(spec.get("display_id") or 0))] + common
+    command = [helper, "--capture-window", str(int(spec.get("window_id") or 0))]
+    app = str(spec.get("bundle_id") or spec.get("app_name") or "")
+    title = str(spec.get("window_title") or "")
+    if app:
+        command += ["--app", app]
+    if title:
+        command += ["--title", title]
+    return command + common + ["--no-cursor"]
+
+SHIELD = """
+(() => {
+  const id = 'browser2onvif-shield';
+  if (document.getElementById(id)) return;
+  const cover = document.createElement('div');
+  cover.id = id;
+  cover.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:transparent;cursor:default;';
+  (document.documentElement || document.body).appendChild(cover);
+})();
+"""
+
+
+def ffmpeg_path():
+    override = os.environ.get("BROWSER2ONVIF_FFMPEG")
+    here = os.path.dirname(os.path.abspath(__file__))
+    if platform_compat.is_windows():
+        import platform_win
+        return platform_win.ffmpeg_path(here)
+    support = os.path.expanduser("~/Library/Application Support/Browser2ONVIF/ffmpeg")
+    candidates = [
+        override,
+        os.path.join(here, "ffmpeg"),
+        os.path.join(here, "vendor", "ffmpeg"),
+        support,
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+@functools.lru_cache(maxsize=4)
+def encoder_names(binary):
+    """Video encoders this ffmpeg build offers. Looked up once per binary."""
+    try:
+        output = subprocess.run(
+            [binary, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=15,
+            **platform_compat.popen_kwargs(),
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    names = set()
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].startswith("V"):
+            names.add(parts[1])
+    return frozenset(names)
+
+
+_HW_ENCODER_BROKEN = threading.Event()
+_DDAGRAB_BROKEN = threading.Event()   # Windows: Desktop Duplication failed once, use gdigrab
+
+
+SOFTWARE_ENCODERS = ("libx264", "libopenh264")   # libx264 only exists in GPL ffmpeg builds; the LGPL builds we ship carry OpenH264
+
+
+def software_encoder(available):
+    """The software H.264 encoder this ffmpeg offers: libx264 (GPL builds, development) else OpenH264 (LGPL builds)."""
+    for name in SOFTWARE_ENCODERS:
+        if name in available:
+            return name
+    return "libx264"   # nothing listed: keep the historic name so the failure message stays familiar
+
+
+def pick_encoder(binary):
+    """Apple's hardware H.264 encoder when ffmpeg has it (and it has not failed), else a software encoder."""
+    forced = os.environ.get("BROWSER2ONVIF_ENCODER", "")
+    available = encoder_names(binary)
+    if platform_compat.is_windows():   # NVENC -> QuickSync -> AMF -> libx264, each probed once
+        import platform_win
+        return platform_win.pick_encoder(binary, available, forced)
+    if forced in SOFTWARE_ENCODERS + ("h264_videotoolbox",) and forced in available:
+        return forced
+    if "h264_videotoolbox" in available and not _HW_ENCODER_BROKEN.is_set() and sys.platform == "darwin":
+        return "h264_videotoolbox"
+    return software_encoder(available)
+
+
+def jpeg_size(data):
+    """(width, height) from a JPEG's SOF marker, or None. Reads only the header segments."""
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return None
+    index = 2
+    limit = len(data)
+    while index + 9 < limit:
+        if data[index] != 0xFF:
+            index += 1
+            continue
+        marker = data[index + 1]
+        if marker == 0xFF:
+            index += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            index += 2
+            continue
+        length = struct.unpack(">H", data[index + 2 : index + 4])[0]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            height, width = struct.unpack(">HH", data[index + 5 : index + 9])
+            return width, height
+        index += 2 + length
+    return None
+
+
+def camera_mac(spec_id):
+    """A unique local MAC so Protect lists each webpage as its own camera."""
+    hex_id = spec_id.replace("-", "")
+    hex_id = (hex_id + "000000000000")[:12]
+    octets = [int(hex_id[index : index + 2], 16) for index in range(0, 12, 2)]
+    octets[0] = (octets[0] | 0x02) & 0xFE
+    return ":".join(f"{part:02X}" for part in octets)
+
+
+def chrome_path():
+    if platform_compat.is_windows():   # Chrome, Edge or Chromium in Program Files / LOCALAPPDATA
+        import platform_win
+        return platform_win.chrome_path()
+    candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+class CameraRuntime:
+    def __init__(self, spec, log):
+        self.spec = spec
+        self.log = log
+        self.name = spec["name"]
+        self.source_type = source_type(spec)
+        self.url = spec.get("url", "")
+        self.url_error = ""
+        if self.source_type == "webpage":
+            try:
+                self.url = validate_page_url(self.url)
+            except ValueError as error:  # e.g. a hand-edited cameras.json
+                self.url_error = str(error)
+        self.encoder = ""
+        self.h264_bytes = 0
+        self.fps = FPS if self.source_type == "webpage" else screen_fps(spec)
+        self.serial = spec["id"].split("-")[0]
+        self.endpoint = f"urn:uuid:{spec['id']}"
+        self.state = "stopped"
+        self.detail = ""
+        self.advertised_ip = ""
+        self.onvif_port = 0
+        self.rtsp_port = 0
+        self.cdp_port = 0
+        self.prefix = 24
+        self.mac = "00:00:00:00:00:00"
+        self.rtsp_url = ""
+        self.device_xaddr = ""
+        self.media_xaddr = ""
+        self.latest_jpeg = b""
+        self.owns_alias = False
+        self.alias_iface = ""
+        self._stop = threading.Event()
+        self._thread = None
+        self._chrome = None
+        self._ffmpeg = None
+        self._cdp = None
+        self._helper = None
+        self.onvif = None
+        self.rtsp = None
+        self.frames = 0
+        self._next_frame = 0.0
+        # Webpage frames are always WIDTH x HEIGHT (fixed Chrome viewport), so ffmpeg needs no scaler.
+        # Screen sources are letterboxed by the helper to fit, so they always get scale + pad.
+        self._needs_scale = self.source_type != "webpage"
+
+    def start(self, discovery, advertised_ip, owns_alias, iface):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self.owns_alias = owns_alias
+        self.alias_iface = iface
+        self.advertised_ip = advertised_ip
+        self.state = "starting"
+        self.detail = "Starting"
+        self._thread = threading.Thread(target=self._run, args=(discovery,), name=f"cam-{self.name}", daemon=True)
+        self._thread.start()
+
+    def stop(self, discovery, release_alias=True):
+        self._stop.set()
+        self._shutdown_processes()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+        if release_alias:
+            self._release_alias()
+        else:
+            self.owns_alias = False
+        self.state = "stopped"
+        self.detail = "Stopped"
+
+    def _run(self, discovery):
+        try:
+            binary = ffmpeg_path()
+            if self.url_error:
+                raise RuntimeError(self.url_error)
+            if not binary:
+                raise RuntimeError("The bundled ffmpeg binary is missing.")
+            if self.source_type == "webpage":
+                browser = chrome_path()
+                if not browser:
+                    raise RuntimeError("Google Chrome or Microsoft Edge is not installed." if platform_compat.is_windows()
+                                       else "Google Chrome is not installed.")
+            else:
+                supported, reason = screencap_supported()
+                if not supported:
+                    raise RuntimeError(reason)
+                browser = screencap_path()
+                if not browser:
+                    raise RuntimeError("The screen capture helper (b2o-screencap) is missing from the app.")
+            iface, primary = netutil.primary_interface()
+            self.mac = camera_mac(self.spec["id"]) if self.owns_alias else netutil.mac_address(iface)
+            mask = netutil.subnet_mask(iface)
+            self.prefix = netutil.prefix_length(mask)
+            if not self.advertised_ip:
+                self.advertised_ip = primary
+            if not self.advertised_ip:
+                raise RuntimeError(f"This {platform_compat.host_label()} does not have an IPv4 address.")
+            if not self.onvif_port:
+                self.onvif_port = netutil.free_port(8100)
+            if not self.rtsp_port:
+                self.rtsp_port = netutil.free_port(8600)
+            if not self.cdp_port and self.source_type == "webpage":
+                self.cdp_port = netutil.free_port(9300)
+            self.rtsp_url = f"rtsp://{self.advertised_ip}:{self.rtsp_port}/live"
+            self.device_xaddr = f"http://{self.advertised_ip}:{self.onvif_port}/onvif/device_service"
+            self.media_xaddr = f"http://{self.advertised_ip}:{self.onvif_port}/onvif/media_service"
+
+            error = discovery.start(primary)
+            if error:
+                self.log(error)
+            self.rtsp = rtsp_server.RtspServer(self.rtsp_port, self.advertised_ip, self.log)
+            self.rtsp.fps = self.fps
+            self.rtsp.start()
+            self.onvif = onvif_server.OnvifServer(self, self.log)
+            self.onvif.start()
+            discovery.add(self)
+            self.log(f"{self.name}: ONVIF {self.device_xaddr}")
+            self.log(f"{self.name}: RTSP {self.rtsp_url}")
+
+            announced = False
+            failures = 0
+            started_at = None
+            while not self._stop.is_set():
+                try:
+                    self._start_capture(binary, browser)
+                    mode = "dedicated IP" if self.owns_alias else "shared IP"
+                    self.state = "running"
+                    self.detail = f"{self.advertised_ip} ({mode})"
+                    if not announced:
+                        self.log(f"{self.name} is on the network at {self.detail}.")
+                        announced = True
+                    else:
+                        self.log(f"{self.name} capture is running again.")
+                    started_at = time.monotonic()
+                    self._capture_loop()
+                    break
+                except Exception as error:
+                    if self._stop.is_set():
+                        break
+                    # Only forgive earlier failures after 30 seconds of steady capture.
+                    if started_at is not None and time.monotonic() - started_at >= 30:
+                        failures = 0
+                    started_at = None
+                    failures += 1
+                    wait = 5 if failures < 5 else 30
+                    self.state = "error"
+                    self.detail = str(error)
+                    self.log(f"{self.name} capture stopped: {error}. Starting it again in {wait} seconds.")
+                    self._shutdown_capture()
+                    if self._stop.wait(wait):
+                        break
+        except Exception as error:
+            if not self._stop.is_set():
+                self.state = "error"
+                self.detail = str(error)
+                self.log(f"{self.name} stopped: {error}")
+        finally:
+            try:
+                discovery.remove(self)
+            except Exception:
+                pass
+            self._shutdown_processes()
+            if self.state != "error":
+                self.state = "stopped"
+                self.detail = "Stopped"
+
+    def _cdp_call(self, method, params, timeout=2):
+        request_id = self._cdp.send(method, params)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self._stop.is_set():
+            message = self._cdp.recv_json()
+            if message and message.get("id") == request_id:
+                return message
+        return None
+
+    def _start_capture(self, binary, browser):
+        if self.source_type != "webpage":
+            return self._start_screen_capture(binary, browser)
+        self._ffmpeg = self._start_ffmpeg(binary)
+        threading.Thread(target=self._read_h264, name=f"h264-{self.name}", daemon=True).start()
+        threading.Thread(target=self._read_ffmpeg_log, name=f"fflog-{self.name}", daemon=True).start()
+        self._chrome = self._start_chrome(browser)
+        self._cdp = cdp.CdpSocket(cdp.page_websocket(self.cdp_port))
+        self._cdp.send("Page.enable")
+        if self.spec.get("view_only") and not self.spec.get("headless"):
+            self._cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": SHIELD})
+            self._cdp.send("Runtime.evaluate", {"expression": SHIELD})
+        # A fixed viewport keeps every captured frame the same size.
+        # A size change in the encoder is what draws the green bars.
+        self._cdp_call(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                "width": WIDTH,
+                "height": HEIGHT,
+                "deviceScaleFactor": 1,
+                "mobile": False,
+            },
+        )
+
+    # ---- Mac window / display sources (ScreenCaptureKit helper) ----
+    def _start_screen_capture(self, binary, helper):
+        self._ffmpeg = self._start_ffmpeg(binary)
+        threading.Thread(target=self._read_h264, name=f"h264-{self.name}", daemon=True).start()
+        threading.Thread(target=self._read_ffmpeg_log, name=f"fflog-{self.name}", daemon=True).start()
+        windows = platform_compat.is_windows() and not os.environ.get("BROWSER2ONVIF_SCREENCAP")
+        if windows:
+            command = self._windows_capture_command(helper)
+        else:
+            command = screencap_command(helper, self.spec, self.fps)
+        # stdin stays open as a control pipe: closing it (or our death) makes the helper quit.
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            **platform_compat.popen_kwargs(),
+        )
+        self._helper = process
+        reader = self._read_mjpeg_frames if windows else self._read_screen_frames
+        threading.Thread(target=reader, args=(process,), name=f"frames-{self.name}", daemon=True).start()
+        threading.Thread(target=self._read_helper_log, args=(process,), name=f"caplog-{self.name}", daemon=True).start()
+
+    def _windows_capture_command(self, binary):
+        """ffmpeg ddagrab (displays, when available and not failed) or gdigrab -> JPEG frames on stdout."""
+        import platform_win
+        use_dda = (self.source_type == "display" and not _DDAGRAB_BROKEN.is_set()
+                   and platform_win.has_ddagrab(binary))
+        self._using_ddagrab = use_dda
+        return platform_win.capture_command(binary, self.spec, self.fps, WIDTH, HEIGHT, use_ddagrab=use_dda)
+
+    def _read_mjpeg_frames(self, process):
+        """Windows: ffmpeg writes back-to-back JPEGs (image2pipe); keep the newest complete one."""
+        import platform_win
+        stream = process.stdout
+        pending = b""
+        try:
+            while not self._stop.is_set():
+                chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
+                if not chunk:
+                    return
+                frames, pending = platform_win.split_jpegs(pending + chunk)
+                if len(pending) > MAX_FRAME_BYTES:
+                    self.log(f"{self.name}: capture sent an oversized frame; restarting it.")
+                    _kill_group(process)
+                    return
+                if frames:
+                    self.latest_jpeg = frames[-1]
+        except (OSError, ValueError):
+            return
+
+    def _read_screen_frames(self, process):
+        """Length-prefixed JPEG frames: 4-byte big-endian length, then the JPEG bytes. No temp files."""
+        stream = process.stdout
+        try:
+            while not self._stop.is_set():
+                header = stream.read(4)
+                if len(header) < 4:
+                    return
+                (length,) = struct.unpack(">I", header)
+                if length == 0 or length > MAX_FRAME_BYTES:
+                    self.log(f"{self.name}: capture helper sent a bad frame size ({length}); restarting it.")
+                    _kill_group(process)
+                    return
+                payload = stream.read(length)
+                if len(payload) < length:
+                    return
+                if payload[:2] != b"\xff\xd8":
+                    self.log(f"{self.name}: capture helper sent data that is not a JPEG; restarting it.")
+                    _kill_group(process)
+                    return
+                self.latest_jpeg = payload
+        except (OSError, ValueError):
+            return
+
+    def _read_helper_log(self, process):
+        for line in process.stderr:
+            text = line.decode("utf-8", "replace").strip()
+            if not text:
+                continue
+            if text.startswith("B2O_MATCHED_WINDOW "):
+                try:
+                    self.spec["window_id"] = int(text.split()[1])
+                except (IndexError, ValueError):
+                    pass
+                continue
+            if text.startswith("b2o-screencap: "):
+                text = text[len("b2o-screencap: "):]
+            self.log(f"{self.name} capture: {text}")
+
+    def _screen_loop(self):
+        period = 1.0 / self.fps
+        next_tick = time.monotonic()
+        while not self._stop.is_set():
+            helper = self._helper
+            if helper is not None and helper.poll() is not None:
+                code = helper.returncode
+                if getattr(self, "_using_ddagrab", False) and not self.latest_jpeg:
+                    _DDAGRAB_BROKEN.set()   # Desktop Duplication unavailable (RDP, old GPU): use gdigrab next time
+                    raise RuntimeError("Desktop Duplication capture did not start; switching to GDI capture")
+                reason = HELPER_EXIT.get(code, f"the capture helper exited (status {code})")
+                raise RuntimeError(reason[0].upper() + reason[1:])
+            self._check_encoder()
+            # The helper only sends a frame when the picture changes; repeat the last one so
+            # the encoder and RTSP clients see a steady frame rate.
+            if self.latest_jpeg:
+                self.frames += 1
+                if self.frames == 1:
+                    self.log(f"{self.name}: receiving the {'window' if self.source_type == 'window' else 'display'}.")
+                self._write_frame(self.latest_jpeg)
+            next_tick += period
+            delay = next_tick - time.monotonic()
+            if delay > 0:
+                if self._stop.wait(delay):
+                    break
+            else:
+                next_tick = time.monotonic()
+
+    def _stop_helper(self):
+        helper, self._helper = self._helper, None
+        if helper is None:
+            return
+        if helper.stdin:
+            try:
+                helper.stdin.close()
+            except OSError:
+                pass
+        _kill_group(helper)
+
+    def _shutdown_capture(self):
+        self._stop_helper()
+        if self._cdp is not None:
+            self._cdp.close()
+            self._cdp = None
+        _kill_group(self._chrome)
+        self._chrome = None
+        if self._ffmpeg is not None and self._ffmpeg.stdin:
+            try:
+                self._ffmpeg.stdin.close()
+            except OSError:
+                pass
+        _kill_group(self._ffmpeg)
+        self._ffmpeg = None
+
+    def _capture_loop(self):
+        if self.source_type != "webpage":
+            return self._screen_loop()
+        # Screencast reads the page while Chrome is still drawing it, which
+        # flashes green bars across the window. A finished screenshot does not.
+        period = 1.0 / self.fps
+        next_tick = time.monotonic()
+        while not self._stop.is_set():
+            if self._chrome and self._chrome.poll() is not None:
+                raise RuntimeError("Chrome quit.")
+            self._check_encoder()
+            message = self._cdp_call(
+                "Page.captureScreenshot",
+                {"format": "jpeg", "quality": 60, "fromSurface": True, "optimizeForSpeed": True},
+                timeout=max(period, SCREENSHOT_TIMEOUT),
+            )
+            raw = ((message or {}).get("result") or {}).get("data")
+            if raw:
+                self.latest_jpeg = base64.b64decode(raw)
+                if not self._needs_scale and jpeg_size(self.latest_jpeg) not in (None, (WIDTH, HEIGHT)):
+                    # Unexpected frame size: restart the encoder with the scaler so the stream never changes size.
+                    self._needs_scale = True
+                    self.latest_jpeg = b""
+                    raise RuntimeError("Page size differs from the stream size; restarting the encoder with scaling.")
+            if self.latest_jpeg:
+                self.frames += 1
+                if self.frames == 1:
+                    self.log(f"{self.name}: receiving the page.")
+                self._write_frame(self.latest_jpeg)
+            next_tick += period
+            delay = next_tick - time.monotonic()
+            if delay > 0:
+                if self._stop.wait(delay):
+                    break
+            else:
+                next_tick = time.monotonic()
+
+    def _check_encoder(self):
+        """Raise when ffmpeg quit. If the hardware encoder never produced output, fall back to software H.264."""
+        if self._ffmpeg and self._ffmpeg.poll() is not None:
+            if self.encoder in ("h264_nvenc", "h264_qsv", "h264_amf") and self.h264_bytes == 0:
+                import platform_win
+                platform_win.mark_encoder_broken(self.encoder)
+                self.log(f"{self.name}: {self.encoder} did not start; trying the next encoder.")
+            if self.encoder == "h264_videotoolbox" and self.h264_bytes == 0:
+                _HW_ENCODER_BROKEN.set()
+                self.log(f"{self.name}: the hardware video encoder did not start; switching to software H.264.")
+            raise RuntimeError("Video encoder quit.")
+
+    def _write_frame(self, payload):
+        try:
+            view = payload
+            while view:
+                written = self._ffmpeg.stdin.write(view)
+                if not written:
+                    raise RuntimeError("Video encoder stopped accepting frames.")
+                view = view[written:]
+        except (BrokenPipeError, OSError):
+            raise RuntimeError("Video encoder stopped accepting frames.")
+
+    def _start_ffmpeg(self, binary):
+        self.encoder = pick_encoder(binary)
+        self.h264_bytes = 0
+        command = [
+            binary,
+            "-hide_banner",
+            "-nostats",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "mjpeg",
+            "-framerate",
+            str(self.fps),
+            "-i",
+            "pipe:0",
+            "-an",
+        ]
+        if self._needs_scale:
+            command += [
+                "-vf",
+                (
+                    f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
+                    f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black"
+                ),
+            ]
+        if self.encoder == "h264_videotoolbox":
+            command += [
+                "-c:v",
+                "h264_videotoolbox",
+                "-realtime",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+                "-profile:v",
+                "baseline",
+                "-level",
+                "3.1",
+                "-g",
+                str(self.fps),
+                "-b:v",
+                "2500k",
+                "-maxrate",
+                "2500k",
+            ]
+        elif self.encoder in ("h264_nvenc", "h264_qsv", "h264_amf"):
+            import platform_win
+            command += platform_win.encoder_args(self.encoder, self.fps)
+        elif self.encoder == "libopenh264":
+            command += platform_compat.openh264_args(self.fps)
+        else:
+            command += [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-pix_fmt",
+                "yuv420p",
+                "-profile:v",
+                "baseline",
+                "-level",
+                "3.1",
+                "-g",
+                str(self.fps),
+                "-keyint_min",
+                str(self.fps),
+                "-sc_threshold",
+                "0",
+                "-b:v",
+                "2500k",
+                "-maxrate",
+                "2500k",
+                "-bufsize",
+                "1000k",
+                "-x264-params",
+                "repeat-headers=1:annexb=1:sliced-threads=0:slices=1",
+            ]
+        command += ["-flush_packets", "1", "-f", "h264", "pipe:1"]
+        self.log(f"{self.name}: encoding with {self.encoder}.")
+        return subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            start_new_session=True,
+            **platform_compat.popen_kwargs(),
+        )
+
+    def _start_chrome(self, browser):
+        profile = os.path.join(_support_dir(), "profiles", self.spec["id"])
+        os.makedirs(profile, mode=0o700, exist_ok=True)
+        _cleanup_stale_profile_chrome(profile, self.log)
+        slot = zlib.crc32(self.spec["id"].encode()) % 8  # stable between launches
+        command = [
+            browser,
+            f"--user-data-dir={profile}",
+            f"--remote-debugging-port={self.cdp_port}",
+            "--remote-debugging-address=127.0.0.1",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-sync",
+            "--disable-extensions",
+            "--hide-scrollbars",
+            "--autoplay-policy=no-user-gesture-required",
+            "--disable-features=Translate,MediaRouter,CanvasOopRasterization",
+            "--disable-zero-copy",
+            "--disable-gpu-memory-buffer-compositor-resources",
+            "--password-store=basic",
+            "--use-mock-keychain",
+            "--force-device-scale-factor=1",
+            f"--window-size={WIDTH},{HEIGHT}",
+            f"--window-position={60 + slot * 36},{60 + slot * 36}",
+            "--new-window",
+        ]
+        if self.spec.get("headless"):
+            command += ["--headless=new", "--enable-webgl", "--ignore-gpu-blocklist", "--", self.url]
+        else:
+            command.append(f"--app={self.url}")
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        # If the profile is already in use, Chrome hands the request to that
+        # instance and exits at once. Do not mistake the old instance's debug
+        # port for ours.
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(
+                    "Chrome exited immediately after launch (profile may be in use by another instance)."
+                )
+            time.sleep(0.2)
+        return process
+
+    def _read_h264(self):
+        stream = self._ffmpeg.stdout if self._ffmpeg else None
+        while stream is not None and not self._stop.is_set():
+            chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
+            if not chunk:
+                break
+            self.h264_bytes += len(chunk)
+            if self.rtsp is not None:
+                self.rtsp.feed(chunk)
+
+    def _read_ffmpeg_log(self):
+        stream = self._ffmpeg.stderr if self._ffmpeg else None
+        if stream is None:
+            return
+        window_start = time.monotonic()
+        logged = 0
+        for line in stream:
+            text = line.decode("utf-8", "replace").strip()
+            if not text:
+                continue
+            now = time.monotonic()
+            if now - window_start >= 60:
+                window_start, logged = now, 0
+            logged += 1
+            if logged <= 20:  # a failing encoder can print thousands of lines a minute
+                self.log(f"{self.name} encoder: {text[:300]}")
+            elif logged == 21:
+                self.log(f"{self.name} encoder: more messages suppressed for a minute.")
+
+    def _shutdown_processes(self):
+        self._shutdown_capture()
+        # stop() and the capture thread's own cleanup can both get here; take each server once.
+        with _SHUTDOWN_LOCK:
+            rtsp, self.rtsp = self.rtsp, None
+            onvif, self.onvif = self.onvif, None
+        if rtsp is not None:
+            rtsp.stop()
+        if onvif is not None:
+            onvif.stop()
+
+    def _release_alias(self):
+        if self.owns_alias and self.alias_iface and self.advertised_ip:
+            ok, message = netutil.remove_alias(self.alias_iface, self.advertised_ip)
+            if not ok:
+                self.log(f"Could not remove {self.advertised_ip}: {message}")
+            self.owns_alias = False
+
+
+def _support_dir():
+    path = platform_compat.support_dir_path()
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def _kill_group(process):
+    if process is None or process.poll() is not None:
+        return
+    if not hasattr(os, "killpg"):   # Windows: end the whole process tree (Chrome renderers, ffmpeg)
+        import platform_win
+        if not platform_win.kill_tree(process.pid):
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            process.terminate()
+        except OSError:
+            return
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            process.kill()
+
+
+def _profiles_root():
+    return os.path.join(_support_dir(), "profiles")
+
+
+def _profile_chrome_pids(profile_dir=None):
+    """PIDs of Chrome processes started by Browser2ONVIF (never the user's own Chrome).
+
+    A process matches only if its command line has --user-data-dir= pointing
+    inside Browser2ONVIF/profiles (or exactly at profile_dir when given).
+    """
+    root = _profiles_root().rstrip("/") + "/"
+    rows = _process_rows()
+    if rows is None:
+        return []
+    if platform_compat.is_windows():
+        root = _profiles_root().rstrip("\\") + "\\"
+        profile_dir = profile_dir.rstrip("\\") if profile_dir else profile_dir
+    pids = []
+    for pid, command in rows:
+        command = command.replace('--user-data-dir="', "--user-data-dir=")
+        if pid == os.getpid():
+            continue
+        needle = "--user-data-dir=" + (profile_dir.rstrip("/") if profile_dir else root)
+        index = command.find(needle)
+        if index < 0:
+            continue
+        if profile_dir:
+            end = index + len(needle)
+            if end < len(command) and command[end] not in " /\\\"":
+                continue
+        pids.append(pid)
+    return pids
+
+
+def _process_rows():
+    """[(pid, command line)] of running processes, or None when they cannot be listed."""
+    if platform_compat.is_windows():
+        import platform_win
+        return platform_win.process_list()
+    try:
+        output = subprocess.run(
+            ["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    rows = []
+    for line in output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        rows.append((int(parts[0]), parts[1]))
+    return rows
+
+
+def _terminate_pids(pids):
+    for sig, wait in ((signal.SIGTERM, 3.0), (getattr(signal, "SIGKILL", signal.SIGTERM), 1.0)):
+        alive = []
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+                alive.append(pid)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if not alive:
+            return
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            alive = [pid for pid in alive if _pid_alive(pid)]
+            if not alive:
+                return
+            time.sleep(0.1)
+        pids = alive
+
+
+def _pid_alive(pid):
+    if platform_compat.is_windows():   # os.kill(pid, 0) would TerminateProcess on Windows
+        import platform_win
+        return platform_win.pid_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _cleanup_stale_profile_chrome(profile_dir, log=None):
+    """End any Chrome still holding this camera's profile, then clear its lock files."""
+    pids = set(_profile_chrome_pids(profile_dir))
+    lock = os.path.join(profile_dir, "SingletonLock")
+    try:
+        target = os.readlink(lock)  # "<host>-<pid>"
+        holder = int(target.rsplit("-", 1)[1])
+        if _pid_alive(holder) and holder in set(_profile_chrome_pids(profile_dir)):
+            pids.add(holder)
+    except (OSError, ValueError, IndexError):
+        pass
+    if pids:
+        if log:
+            log(f"Ending leftover Chrome using this camera's profile (PID {', '.join(map(str, sorted(pids)))}).")
+        _terminate_pids(sorted(pids))
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        path = os.path.join(profile_dir, name)
+        try:
+            if os.path.lexists(path):
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+def kill_orphan_profile_chrome(log=None):
+    """End every Chrome started by Browser2ONVIF. Leaves other Chrome windows alone."""
+    pids = _profile_chrome_pids()
+    if pids:
+        if log:
+            log(f"Ending {len(pids)} leftover Browser2ONVIF Chrome process(es).")
+        _terminate_pids(sorted(pids))
+    root = _profiles_root()
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return
+    for entry in entries:
+        for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+            path = os.path.join(root, entry, name)
+            try:
+                if os.path.lexists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+
+
+def _helper_pids():
+    """PIDs of b2o-screencap capture processes (matched by the helper's own file name only)."""
+    if platform_compat.is_windows():   # our ffmpeg capture processes carry the b2o-screencap marker
+        import platform_win
+        return [pid for pid, command in platform_win.process_list()
+                if pid != os.getpid() and "comment=" + platform_win.CAPTURE_MARKER in command]
+    try:
+        output = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pids = []
+    for line in output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid, command = int(parts[0]), parts[1]
+        argv0 = command.split(" --", 1)[0]
+        if pid != os.getpid() and os.path.basename(argv0) == HELPER_NAME and " --capture-" in command:
+            pids.append(pid)
+    return pids
+
+
+def kill_orphan_capture_helpers(log=None):
+    """End capture helpers left by a crashed run. (They also quit by themselves when orphaned.)"""
+    pids = _helper_pids()
+    if pids:
+        if log:
+            log(f"Ending {len(pids)} leftover screen capture helper(s).")
+        _terminate_pids(sorted(pids))

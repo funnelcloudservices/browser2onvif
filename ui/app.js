@@ -1,0 +1,1503 @@
+// Browser2ONVIF dashboard (vanilla JS, no dependencies).
+// Keyed card updates (no preview flicker) and safe DOM text handling (textContent only).
+(() => {
+  'use strict';
+
+  // ---------- appearance (runs before first paint; app.js is loaded in <head>) ----------
+  const THEME_KEY = 'b2o_theme';
+  const THEMES = ['system', 'dark', 'light'];
+  function readTheme() {
+    // The native shell injects its saved choice: localStorage does not survive relaunches there
+    // because the server port (and so the web origin) changes every launch.
+    let mode = window.__B2O_NATIVE_THEME;
+    try { mode = mode || localStorage.getItem(THEME_KEY); } catch (_) { /* storage blocked */ }
+    return THEMES.includes(mode) ? mode : 'system';
+  }
+  function applyTheme(mode, notifyNative) {
+    if (!THEMES.includes(mode)) mode = 'system';
+    const root = document.documentElement;
+    if (mode === 'system') root.removeAttribute('data-theme'); else root.setAttribute('data-theme', mode);
+    try { localStorage.setItem(THEME_KEY, mode); } catch (_) { /* ignore */ }
+    const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.theme;
+    if (bridge && notifyNative !== false) { try { bridge.postMessage(mode); } catch (_) { /* ignore */ } }
+    document.querySelectorAll('[data-theme-choice]').forEach((b) => {
+      const on = b.dataset.themeChoice === mode;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+    return mode;
+  }
+  applyTheme(readTheme());
+
+  // ---------- token & API ----------
+  const params = new URLSearchParams(location.search);
+  let token = params.get('token') || sessionStorage.getItem('b2o-token') || '';
+  if (params.get('token')) {
+    sessionStorage.setItem('b2o-token', token);
+    history.replaceState(null, '', location.pathname); // keep the token out of the visible URL
+  }
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  async function api(path, { method = 'GET', body } = {}) {
+    const opts = { method, headers: { 'X-Auth-Token': token } };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    } else if (method !== 'GET') {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = '{}';
+    }
+    const res = await fetch(path, opts);
+    let data = null;
+    const text = await res.text();
+    if (text) { try { data = JSON.parse(text); } catch (_) { data = { error: text }; } }
+    if (!res.ok) throw new Error((data && data.error) || res.status + ' ' + res.statusText);
+    return data;
+  }
+
+  const snapshotUrl = (id) => '/api/cameras/' + encodeURIComponent(id) + '/snapshot?token=' +
+    encodeURIComponent(token) + '&t=' + Date.now();
+
+  // ---------- state ----------
+  const state = { cameras: [], settings: {}, unifi: {}, blueiris: {}, onvifCreds: {}, buildExpiry: {}, live: 0 };
+  const logs = [];
+  const MAX_LOGS = 1000;
+  let editingId = null;
+
+  // ---------- helpers ----------
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  let toastTimer = 0;
+  function toast(message, kind) {
+    const t = $('#toast');
+    if (!t) return;
+    t.textContent = message;
+    t.className = 'toast show' + (kind ? ' ' + kind : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.className = 'toast'; }, 2400);
+  }
+
+  async function copyText(text, label) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      const ta = el('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (_) { /* ignore */ }
+      ta.remove();
+    }
+    toast((label || 'Text') + ' copied');
+  }
+
+  async function run(action, okMessage) {
+    try {
+      const result = await action();
+      if (okMessage) toast(okMessage);
+      return result;
+    } catch (err) {
+      toast(err.message || String(err), 'error');
+      return undefined;
+    }
+  }
+
+  const SOURCE_LABEL = { webpage: 'Webpage', window: 'App Window', display: 'Display' };
+  const STATE_LABEL = { running: 'Live', starting: 'Starting', error: 'Error', stopped: 'Offline' };
+  const isActive = (cam) => cam.state === 'running' || cam.state === 'starting';
+
+  // ---------- navigation ----------
+  function showView(name) {
+    $$('[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
+    $$('main section[id^="view-"], section.view').forEach((s) => s.classList.toggle('active', s.id === 'view-' + name));
+    if (name === 'logs') renderLogs(true);
+    if (name === 'nvrs') loadNvrConfigs(true);
+  }
+
+  // ---------- cameras ----------
+  function cameraActions(cam) {
+    return {
+      toggle: () => run(() => api('/api/cameras/' + cam.id + '/' + (isActive(cam) ? 'stop' : 'start'), { method: 'POST' }),
+        (isActive(cam) ? 'Stopping ' : 'Starting ') + cam.name),
+      restart: () => run(() => api('/api/cameras/' + cam.id + '/restart', { method: 'POST' }), 'Restarting ' + cam.name),
+      edit: () => openModal(cam),
+      remove: () => {
+        if (!confirm('Remove ' + cam.name + '? Its saved settings will be deleted.')) return;
+        run(() => api('/api/cameras/' + cam.id, { method: 'DELETE' }), 'Removed ' + cam.name).then(refresh);
+      },
+    };
+  }
+
+  function buildCard(cam) {
+    const card = el('article', 'card');
+    card.dataset.id = cam.id;
+
+    const preview = el('div', 'card-preview');
+    const img = el('img');
+    img.alt = '';
+    img.decoding = 'async';
+    img.draggable = false;
+    img.addEventListener('load', () => preview.classList.add('has-frame'));
+    img.addEventListener('error', () => preview.classList.remove('has-frame'));
+    const offline = el('div', 'offline');
+    offline.append(el('span', 'offline-icon', '\u25CE'), el('span', 'offline-text', 'Offline'));
+    const live = el('span', 'badge live-badge', 'LIVE');
+    const hint = el('span', 'expand-hint', 'Click to expand');
+    preview.append(img, offline, live, hint);
+    preview.title = 'Open a larger live preview';
+    preview.addEventListener('click', () => {
+      const current = state.cameras.find((c) => c.id === cam.id);
+      if (current && current.state === 'running') openPreview(cam.id);
+    });
+
+    const body = el('div', 'card-body');
+    const head = el('div', 'card-head');
+    const titleWrap = el('div', 'card-title');
+    titleWrap.append(el('span', 'status-dot'), el('h3', 'card-name'));
+    const stateLabel = el('span', 'card-state');
+    head.append(titleWrap, stateLabel);
+
+    const meta = el('div', 'card-meta');
+    meta.append(el('span', 'pill ip-pill'), el('span', 'badge src-badge'), el('span', 'badge mode-badge'));
+
+    const page = el('div', 'card-url');
+
+    const urls = el('div', 'card-urls');
+    for (const kind of ['onvif', 'rtsp']) {
+      const row = el('div', 'url-row');
+      row.dataset.kind = kind;
+      const label = el('span', 'url-label', kind.toUpperCase());
+      const value = el('code', 'url-value');
+      const copy = el('button', 'copy-btn', 'Copy');
+      copy.type = 'button';
+      copy.addEventListener('click', () => {
+        const current = state.cameras.find((c) => c.id === cam.id);
+        if (current) copyText(kind === 'onvif' ? current.onvif_url : current.rtsp_url, kind.toUpperCase() + ' URL');
+      });
+      row.append(label, value, copy);
+      urls.append(row);
+    }
+
+    const detail = el('div', 'card-detail');
+
+    const actions = el('div', 'card-actions');
+    const toggle = el('button', 'btn btn-primary toggle-btn');
+    const restart = el('button', 'btn btn-ghost restart-btn', 'Restart');
+    const edit = el('button', 'btn btn-ghost edit-btn', 'Edit');
+    const remove = el('button', 'btn btn-ghost btn-danger', 'Remove');
+    [toggle, restart, edit, remove].forEach((b) => { b.type = 'button'; });
+    restart.title = 'Stop and start this camera, keeping its address and ports';
+    const current = () => state.cameras.find((c) => c.id === cam.id) || cam;
+    toggle.addEventListener('click', () => cameraActions(current()).toggle());
+    restart.addEventListener('click', () => cameraActions(current()).restart());
+    edit.addEventListener('click', () => cameraActions(current()).edit());
+    remove.addEventListener('click', () => cameraActions(current()).remove());
+    actions.append(toggle, restart, edit, remove);
+
+    body.append(head, meta, page, urls, detail, actions);
+    card.append(preview, body);
+    return card;
+  }
+
+  function updateCard(card, cam) {
+    card.dataset.state = cam.state;
+    const dot = $('.status-dot', card);
+    dot.className = 'status-dot ' + cam.state;
+    $('.card-name', card).textContent = cam.name;
+    const stateLabel = $('.card-state', card);
+    stateLabel.textContent = STATE_LABEL[cam.state] || cam.state;
+    stateLabel.className = 'card-state ' + cam.state;
+    const ip = $('.ip-pill', card);
+    ip.textContent = cam.ip ? cam.ip + (cam.shared_ip ? ' \u00B7 shared' : '') : (cam.dedicated_ip ? 'Dedicated IP' : 'Shared IP');
+    ip.classList.toggle('muted', !cam.ip);
+    const kind = cam.source_type || 'webpage';
+    const src = $('.src-badge', card);
+    src.textContent = cam.source_label || SOURCE_LABEL[kind] || 'Webpage';
+    src.className = 'badge src-badge src-' + kind;
+    $('.mode-badge', card).textContent = cam.mode;
+    const target = cam.target || cam.url || '';
+    $('.card-url', card).textContent = target;
+    $('.card-url', card).title = target;
+    for (const row of $$('.url-row', card)) {
+      const value = row.dataset.kind === 'onvif' ? cam.onvif_url : cam.rtsp_url;
+      $('.url-value', row).textContent = value || (row.dataset.kind === 'onvif'
+        ? 'Port ' + cam.ports.onvif + ' \u2014 start to publish' : 'Port ' + cam.ports.rtsp + ' \u2014 start to publish');
+      $('.copy-btn', row).disabled = !value;
+      row.classList.toggle('muted', !value);
+    }
+    const detail = $('.card-detail', card);
+    const showDetail = cam.state === 'error' && cam.detail;
+    detail.textContent = showDetail ? cam.detail : '';
+    detail.hidden = !showDetail;
+    const toggle = $('.toggle-btn', card);
+    toggle.textContent = isActive(cam) ? 'Stop' : 'Start';
+    toggle.classList.toggle('btn-primary', !isActive(cam));
+    toggle.classList.toggle('btn-secondary', isActive(cam));
+    $('.edit-btn', card).disabled = isActive(cam);
+    const restartBtn = $('.restart-btn', card);
+    restartBtn.hidden = cam.state !== 'running' && cam.state !== 'error';
+    const preview = $('.card-preview', card);
+    preview.classList.toggle('is-live', cam.state === 'running');
+    if (cam.state !== 'running') {
+      preview.classList.remove('has-frame');
+      $('.offline-text', card).textContent = cam.state === 'starting' ? 'Starting\u2026' : cam.state === 'error' ? 'Reconnecting\u2026' : 'Offline';
+    }
+  }
+
+  function renderCameras() {
+    const grid = $('#cameraGrid');
+    const empty = $('#emptyState');
+    const seen = new Set();
+    state.cameras.forEach((cam, index) => {
+      seen.add(cam.id);
+      let card = grid.querySelector('.card[data-id="' + CSS.escape(cam.id) + '"]');
+      if (!card) card = buildCard(cam);
+      if (grid.children[index] !== card) grid.insertBefore(card, grid.children[index] || null);
+      updateCard(card, cam);
+    });
+    $$('.card', grid).forEach((card) => { if (!seen.has(card.dataset.id)) card.remove(); });
+    if (empty) empty.hidden = state.cameras.length > 0;
+    grid.hidden = state.cameras.length === 0;
+    renderSidebar();
+  }
+
+  function renderSidebar() {
+    const list = $('#sidebarCameras');
+    const seen = new Set();
+    state.cameras.forEach((cam, index) => {
+      seen.add(cam.id);
+      let item = list.querySelector('[data-id="' + CSS.escape(cam.id) + '"]');
+      if (!item) {
+        item = el('li', 'side-cam');
+        item.dataset.id = cam.id;
+        const label = el('button', 'side-cam-label');
+        label.type = 'button';
+        label.append(el('span', 'status-dot'), el('span', 'side-cam-name'));
+        label.addEventListener('click', () => {
+          showView('cameras');
+          const card = $('#cameraGrid .card[data-id="' + CSS.escape(cam.id) + '"]');
+          if (card) { card.scrollIntoView({ behavior: 'smooth', block: 'center' }); card.classList.add('flash'); setTimeout(() => card.classList.remove('flash'), 900); }
+        });
+        const quick = el('button', 'side-cam-toggle');
+        quick.type = 'button';
+        quick.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const current = state.cameras.find((c) => c.id === cam.id);
+          if (current) cameraActions(current).toggle();
+        });
+        item.append(label, quick);
+      }
+      if (list.children[index] !== item) list.insertBefore(item, list.children[index] || null);
+      $('.status-dot', item).className = 'status-dot ' + cam.state;
+      $('.side-cam-name', item).textContent = cam.name;
+      const quick = $('.side-cam-toggle', item);
+      quick.textContent = isActive(cam) ? '\u25A0' : '\u25B6';
+      quick.title = (isActive(cam) ? 'Stop ' : 'Start ') + cam.name;
+      quick.setAttribute('aria-label', quick.title);
+    });
+    $$('.side-cam', list).forEach((item) => { if (!seen.has(item.dataset.id)) item.remove(); });
+    const live = state.cameras.filter((c) => c.state === 'running').length;
+    const pill = $('#liveCount');
+    pill.textContent = live + ' live';
+    pill.classList.toggle('on', live > 0);
+  }
+
+  // Refresh previews of running cameras without rebuilding the <img>.
+  function refreshSnapshots() {
+    if (document.hidden || !$('#view-cameras').classList.contains('active')) return;
+    for (const cam of state.cameras) {
+      if (cam.state !== 'running') continue;
+      const card = $('#cameraGrid .card[data-id="' + CSS.escape(cam.id) + '"]');
+      if (!card) continue;
+      const img = $('.card-preview img', card);
+      if (img.dataset.loading === '1') continue;
+      const next = new Image();
+      img.dataset.loading = '1';
+      next.onload = () => { img.src = next.src; img.dataset.loading = ''; };
+      next.onerror = () => { img.dataset.loading = ''; }; // 204 while the first frame is pending
+      next.src = snapshotUrl(cam.id);
+    }
+  }
+
+  // ---------- live preview modal ----------
+  let previewId = null;
+  let previewTimer = 0;
+  let previewLoading = false;
+
+  function openPreview(id) {
+    previewId = id;
+    const stage = $('.preview-stage', $('#previewModal'));
+    stage.classList.remove('has-frame');
+    $('#previewImg').removeAttribute('src');
+    updatePreviewMeta();
+    $('#previewModal').classList.add('open');
+    refreshPreview();
+    clearInterval(previewTimer);
+    previewTimer = setInterval(refreshPreview, 1000);
+    setTimeout(() => $('#previewClose').focus(), 30);
+  }
+
+  function closePreview() {
+    previewId = null;
+    clearInterval(previewTimer);
+    previewTimer = 0;
+    $('#previewModal').classList.remove('open');
+  }
+
+  function updatePreviewMeta() {
+    if (!previewId) return;
+    const cam = state.cameras.find((c) => c.id === previewId);
+    if (!cam) { closePreview(); return; }
+    $('#previewName').textContent = cam.name;
+    const ip = $('#previewIp');
+    ip.textContent = cam.ip || 'No address';
+    $('#previewDot').className = 'status-dot ' + cam.state;
+    $('.live-chip', $('#previewModal')).hidden = cam.state !== 'running';
+    if (cam.state !== 'running') {
+      $('.preview-stage', $('#previewModal')).classList.remove('has-frame');
+      $('#previewOffline .offline-text').textContent = cam.state === 'starting' ? 'Starting\u2026' : cam.state === 'error' ? 'Reconnecting\u2026' : 'Camera stopped';
+    }
+  }
+
+  function refreshPreview() {
+    if (!previewId || previewLoading || document.hidden) return;
+    const cam = state.cameras.find((c) => c.id === previewId);
+    if (!cam || cam.state !== 'running') return;
+    const id = previewId;
+    const next = new Image();
+    previewLoading = true;
+    next.onload = () => {
+      previewLoading = false;
+      if (previewId !== id) return;
+      $('#previewImg').src = next.src;
+      $('.preview-stage', $('#previewModal')).classList.add('has-frame');
+    };
+    next.onerror = () => { previewLoading = false; };
+    next.src = snapshotUrl(id);
+  }
+
+  // ---------- modal ----------
+  // Source picker state for App Window / Display cameras.
+  const picker = { source: 'webpage', sources: null, loading: false, selected: null, saved: null, autoName: '' };
+
+  function setSource(kind) {
+    picker.source = SOURCE_LABEL[kind] ? kind : 'webpage';
+    $$('[data-source]').forEach((b) => {
+      const on = b.dataset.source === picker.source;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+    const screen = picker.source !== 'webpage';
+    $('#cameraForm').classList.toggle('screen-mode', screen);
+    $('#screenFields').hidden = !screen;
+    $('#pickerLabel').textContent = picker.source === 'display' ? 'Display' : 'App Window';
+    $('#camName').placeholder = screen ? (picker.source === 'display' ? 'Display 1' : 'Safari \u2014 Radar') : 'Weather Radar';
+    if (picker.selected && picker.selected.kind !== picker.source) picker.selected = null;
+    if (screen) {
+      if (!picker.sources) loadSources(); else renderPicker();
+    }
+  }
+
+  async function loadSources() {
+    picker.loading = true;
+    $('#capRefresh').disabled = true;
+    const status = $('#capStatus');
+    status.className = 'cap-status';
+    status.textContent = 'Looking for windows and displays\u2026';
+    try {
+      picker.sources = await api('/api/capture/sources');
+    } catch (err) {
+      picker.sources = { available: false, permission: false, displays: [], windows: [], error: err.message };
+    } finally {
+      picker.loading = false;
+      $('#capRefresh').disabled = false;
+    }
+    renderPicker();
+  }
+
+  function itemLabel(kind, item) {
+    if (kind === 'display') return { main: item.name, sub: item.model ? item.model + (item.main ? ' \u00B7 main display' : '') : (item.main ? 'Main display' : ''), size: '' };
+    return { main: item.app || item.bundle_id || 'App', sub: item.title || 'Untitled window', size: item.width + '\u00D7' + item.height };
+  }
+
+  function autoNameFor(kind, item) {
+    if (kind === 'display') return (item.name || 'Display').split(' (')[0];
+    const title = (item.title || '').trim();
+    const short = title.length > 32 ? title.slice(0, 31) + '\u2026' : title;
+    return short ? (item.app || 'App') + ' \u2014 ' + short : (item.app || 'App Window');
+  }
+
+  function pick(kind, item) {
+    picker.selected = { kind, item };
+    const name = $('#camName');
+    if (!name.value.trim() || name.value === picker.autoName) {
+      picker.autoName = autoNameFor(kind, item);
+      name.value = picker.autoName;
+    }
+    renderPicker();
+  }
+
+  function renderPicker() {
+    const kind = picker.source;
+    const data = picker.sources || { displays: [], windows: [] };
+    const list = $('#capList');
+    const status = $('#capStatus');
+    const notice = $('#capPermission');
+    const needPermission = data.available !== false && data.permission === false;
+    notice.hidden = !needPermission;
+    let items = (kind === 'display' ? data.displays : data.windows) || [];
+    const sel = picker.selected && picker.selected.kind === kind ? picker.selected.item : null;
+    // Editing a camera whose window/display is not around right now: keep it selectable.
+    const saved = picker.saved && picker.saved.kind === kind ? picker.saved.item : null;
+    const frag = document.createDocumentFragment();
+    const present = saved && items.some((i) => i.id === saved.id);
+    const rows = saved && !present ? [Object.assign({ _saved: true }, saved)].concat(items) : items;
+    for (const item of rows) {
+      const label = itemLabel(kind, item);
+      const row = el('button', 'cap-item');
+      row.type = 'button';
+      row.setAttribute('role', 'option');
+      const selected = !!sel && sel.id === item.id;
+      row.classList.toggle('selected', selected);
+      row.classList.toggle('saved', !!item._saved);
+      row.setAttribute('aria-selected', selected ? 'true' : 'false');
+      const icon = el('span', 'cap-item-icon', kind === 'display' ? '\u25AD' : (label.main || '?').charAt(0).toUpperCase());
+      const text = el('span', 'cap-item-text');
+      text.append(el('span', 'cap-item-app', label.main), el('span', 'cap-item-title', item._saved ? 'Saved choice \u2014 not open right now' + (label.sub ? ' (' + label.sub + ')' : '') : label.sub));
+      row.append(icon, text);
+      if (label.size) row.append(el('span', 'cap-item-size', label.size));
+      row.addEventListener('click', () => pick(kind, item));
+      frag.append(row);
+    }
+    list.replaceChildren(frag);
+    status.className = 'cap-status';
+    if (picker.loading) status.textContent = 'Looking for windows and displays\u2026';
+    else if (data.available === false) { status.className = 'cap-status error'; status.textContent = data.error || 'Screen capture is not available on this Mac.'; }
+    else if (needPermission) status.textContent = '';
+    else if (!items.length) status.textContent = kind === 'display' ? 'No displays found.' : 'No app windows found. Open the app you want to capture, then press Refresh.';
+    else status.textContent = items.length + (kind === 'display' ? (items.length === 1 ? ' display' : ' displays') : (items.length === 1 ? ' window' : ' windows')) + ' available';
+  }
+
+  async function grantPermission() {
+    const result = await run(() => api('/api/capture/request-permission', { method: 'POST' }));
+    if (!result) return;
+    if (result.granted) { toast('Screen Recording access is on'); loadSources(); }
+    else toast(result.opened_settings ? 'Allow Browser2ONVIF in System Settings, then reopen the app' : 'Allow Browser2ONVIF under Screen Recording, then reopen the app');
+  }
+
+  function openModal(cam) {
+    editingId = cam ? cam.id : null;
+    $('#cameraModalTitle').textContent = cam ? 'Edit Camera' : 'Add Camera';
+    $('#camSave').textContent = cam ? 'Save Changes' : 'Add Camera';
+    $('#camName').value = cam ? cam.name : '';
+    $('#camUrl').value = cam && cam.source_type === 'webpage' ? cam.url : '';
+    $('#camHeadless').checked = cam ? !!cam.headless : false;
+    $('#camViewOnly').checked = cam ? !!cam.view_only : false;
+    $('#camDedicated').checked = cam ? !!cam.dedicated_ip : true;
+    const kind = (cam && cam.source_type) || 'webpage';
+    $('#camFps').value = String(cam && kind !== 'webpage' ? cam.fps : 15);
+    if (!$('#camFps').value) $('#camFps').value = '15';
+    picker.selected = null;
+    picker.saved = null;
+    picker.autoName = '';
+    picker.sources = null;
+    if (cam && kind === 'window') {
+      const item = { id: cam.window_id, app: cam.app_name, bundle_id: cam.bundle_id, title: cam.window_title, width: 0, height: 0 };
+      picker.saved = picker.selected = { kind, item };
+    } else if (cam && kind === 'display') {
+      const item = { id: cam.display_id, name: cam.display_name || cam.target, model: '', main: false };
+      picker.saved = picker.selected = { kind, item };
+    }
+    setSource(kind);
+    $('#cameraModal').classList.add('open');
+    setTimeout(() => $('#camName').focus(), 30);
+  }
+
+  function closeModal() {
+    $('#cameraModal').classList.remove('open');
+    editingId = null;
+  }
+
+  function modalBody() {
+    const kind = picker.source;
+    const name = $('#camName').value.trim();
+    const dedicated = $('#camDedicated').checked;
+    if (kind === 'webpage') {
+      const body = { name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated };
+      if (!body.name || !body.url) throw new Error('Name and webpage are both required.');
+      return body;
+    }
+    const sel = picker.selected && picker.selected.kind === kind ? picker.selected.item : null;
+    if (!sel) throw new Error(kind === 'display' ? 'Pick a display.' : 'Pick an app window.');
+    if (!name) throw new Error('Name is required.');
+    const fps = parseInt($('#camFps').value, 10) || 15;
+    if (kind === 'display') return { source_type: 'display', name, display_id: sel.id, display_name: sel.name, fps, dedicated_ip: dedicated };
+    return { source_type: 'window', name, window_id: sel.id, app_name: sel.app, bundle_id: sel.bundle_id, window_title: sel.title, fps, dedicated_ip: dedicated };
+  }
+
+  async function saveModal(event) {
+    if (event) event.preventDefault();
+    let body;
+    try { body = modalBody(); } catch (err) { toast(err.message, 'error'); return; }
+    const editing = editingId;
+    const result = await run(() => editing
+      ? api('/api/cameras/' + editing, { method: 'PUT', body })
+      : api('/api/cameras', { method: 'POST', body }), editing ? 'Camera saved' : 'Camera added');
+    if (result) { closeModal(); refresh(); }
+  }
+
+  // ---------- UniFi ----------
+  function renderUnifi(force) {
+    const u = state.unifi || {};
+    const host = $('#unifiHost');
+    const user = $('#unifiUser');
+    if (force || document.activeElement !== host) host.value = u.host || '';
+    if (force || document.activeElement !== user) user.value = u.username || '';
+    $('#unifiPassword').placeholder = u.password_saved ? 'Saved in Keychain \u2014 leave blank to keep' : 'Local admin password';
+    $('#unifiKey').placeholder = u.api_key_saved ? 'Saved in Keychain \u2014 leave blank to keep' : 'Integration API key';
+    for (const [id, saved] of [['#pwBadge', u.password_saved], ['#keyBadge', u.api_key_saved]]) {
+      const b = $(id);
+      b.textContent = saved ? 'In Keychain' : 'Not saved';
+      b.className = 'badge keychain ' + (saved ? 'saved' : 'unsaved');
+    }
+  }
+
+  function resetSecretFields() {
+    $$('[data-toggle]').forEach((btn) => {
+      const input = document.getElementById(btn.dataset.toggle);
+      if (input) input.type = 'password';
+      btn.setAttribute('aria-pressed', 'false');
+    });
+  }
+
+  function unifiBody() {
+    return {
+      host: $('#unifiHost').value.trim(),
+      username: $('#unifiUser').value.trim(),
+      password: $('#unifiPassword').value,
+      api_key: $('#unifiKey').value,
+    };
+  }
+
+  function showUnifiResult(message, ok) {
+    const banner = $('#unifiResult');
+    banner.textContent = message;
+    banner.className = 'banner ' + (ok ? 'ok' : 'error');
+    banner.hidden = false;
+  }
+
+  async function saveUnifi(event) {
+    if (event) event.preventDefault();
+    const result = await run(() => api('/api/unifi/save', { method: 'POST', body: unifiBody() }), 'UniFi settings saved');
+    if (result) {
+      resetSecretFields();
+      $('#unifiPassword').value = '';
+      $('#unifiKey').value = '';
+      state.unifi = Object.assign({}, state.unifi, result);
+      renderUnifi(true);
+    }
+  }
+
+  async function checkUnifi() {
+    const button = $('#unifiCheck');
+    button.disabled = true;
+    const original = button.textContent;
+    button.textContent = 'Testing\u2026';
+    const banner = $('#unifiResult');
+    banner.textContent = 'Contacting the console\u2026';
+    banner.className = 'banner pending';
+    banner.hidden = false;
+    try {
+      const result = await api('/api/unifi/check', { method: 'POST', body: unifiBody() });
+      resetSecretFields();
+      $('#unifiPassword').value = '';
+      $('#unifiKey').value = '';
+      showUnifiResult(result.message, result.ok);
+    } catch (err) {
+      showUnifiResult(err.message, false);
+    } finally {
+      button.disabled = false;
+      button.textContent = original;
+      refresh();
+    }
+  }
+
+  let resetPinTimer = null;
+  async function resetUnifiPin() {
+    const button = $('#unifiResetPin');
+    if (!button.dataset.armed) {
+      button.dataset.armed = '1';
+      button.textContent = 'Click again to confirm';
+      resetPinTimer = setTimeout(() => { delete button.dataset.armed; button.textContent = 'Reset Pinned Certificate'; }, 4000);
+      return;
+    }
+    clearTimeout(resetPinTimer);
+    delete button.dataset.armed;
+    button.textContent = 'Reset Pinned Certificate';
+    try {
+      const result = await api('/api/unifi/reset-pin', { method: 'POST', body: { host: $('#unifiHost').value.trim() } });
+      showUnifiResult(result.message, result.ok);
+    } catch (err) {
+      showUnifiResult(err.message, false);
+    } finally {
+      refresh();
+    }
+  }
+
+  // ---------- NVRs: Blue Iris + generic ONVIF/RTSP ----------
+  // Every value below comes from the local API or from Blue Iris. It is only ever placed with
+  // textContent (via el()), never as HTML.
+  const nvr = { tab: 'unifi', configs: [], signature: '', selected: '', preset: 'blueiris', check: null, optionKey: '', biDirty: false };
+
+  function setNvrTab(name) {
+    if (!['unifi', 'blueiris', 'generic'].includes(name)) name = 'unifi';
+    nvr.tab = name;
+    $$('[data-nvr-tab]').forEach((b) => {
+      const on = b.dataset.nvrTab === name;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    $$('[data-nvr-panel]').forEach((p) => { p.hidden = p.dataset.nvrPanel !== name; });
+  }
+
+  const cameraSignature = () => state.cameras
+    .map((c) => [c.id, c.name, c.ip, c.state, c.fps, c.ports && c.ports.onvif, c.ports && c.ports.rtsp].join('|')).join(';') +
+    '#' + [(state.onvifCreds || {}).username, (state.onvifCreds || {}).has_custom_password, (state.onvifCreds || {}).require_auth].join('|');
+
+  async function loadNvrConfigs(force) {
+    const signature = cameraSignature();
+    if (!force && signature === nvr.signature) return;
+    try {
+      const data = await api('/api/nvr/configs');
+      nvr.configs = (data && data.cameras) || [];
+      nvr.signature = signature;
+      renderNvr();
+    } catch (err) {
+      toast(err.message || String(err), 'error');
+    }
+  }
+
+  function copyRow(label, value, wide) {
+    const row = el('div', 'url-row nvr-row');
+    const tag = el('span', 'url-label' + (wide ? ' wide' : ''), label);
+    const code = el('code', 'url-value', value);
+    code.title = value;
+    const copy = el('button', 'copy-btn', 'Copy');
+    copy.type = 'button';
+    copy.addEventListener('click', () => copyText(value, label));
+    row.append(tag, code, copy);
+    return row;
+  }
+
+  function copyCard(label, value) {
+    const card = el('div', 'copy-card');
+    const head = el('div', 'copy-card-head');
+    const copy = el('button', 'copy-btn', 'Copy');
+    copy.type = 'button';
+    copy.addEventListener('click', () => copyText(value, label));
+    head.append(el('span', 'copy-label', label), copy);
+    const code = el('code', 'copy-value', value);
+    card.append(head, code);
+    return card;
+  }
+
+  function codeBlock(label, text) {
+    const wrap = el('div', 'code-block');
+    const head = el('div', 'code-head');
+    const copy = el('button', 'copy-btn', 'Copy');
+    copy.type = 'button';
+    copy.addEventListener('click', () => copyText(text, label));
+    head.append(el('span', 'copy-label', label), copy);
+    wrap.append(head, el('pre', 'code-pre', text));
+    return wrap;
+  }
+
+  function stepsList(steps) {
+    const list = el('ol', 'nvr-steps');
+    (steps || []).forEach((step) => list.append(el('li', '', step)));
+    return list;
+  }
+
+  function presetBody(preset) {
+    const frag = document.createDocumentFragment();
+    if ((preset.fields || []).length) {
+      const rows = el('div', 'nvr-rows');
+      preset.fields.forEach((f) => rows.append(copyRow(f.label, f.value, true)));
+      frag.append(rows);
+    }
+    (preset.blocks || []).forEach((b) => frag.append(codeBlock(b.label, b.text)));
+    if ((preset.steps || []).length) frag.append(stepsList(preset.steps));
+    return frag;
+  }
+
+  function selectedConfig() {
+    return nvr.configs.find((c) => c.id === nvr.selected) || nvr.configs[0] || null;
+  }
+
+  function renderGeneric() {
+    const select = $('#nvrCamera');
+    const empty = !nvr.configs.length;
+    $('#nvrEmpty').hidden = !empty;
+    $('#nvrGeneric').hidden = empty;
+    select.disabled = empty;
+    const optionKey = nvr.configs.map((c) => c.id + '\u0000' + c.name).join('\u0001');
+    if (optionKey !== nvr.optionKey) {
+      nvr.optionKey = optionKey;
+      select.replaceChildren();
+      nvr.configs.forEach((c) => {
+        const opt = el('option', '', c.name || 'Camera');
+        opt.value = c.id;
+        select.append(opt);
+      });
+    }
+    if (empty) return;
+    if (!nvr.configs.some((c) => c.id === nvr.selected)) nvr.selected = nvr.configs[0].id;
+    select.value = nvr.selected;
+    const cfg = selectedConfig();
+    const note = $('#nvrNote');
+    note.textContent = cfg.note || '';
+    note.hidden = !cfg.note;
+
+    const grid = $('#nvrCopyGrid');
+    grid.replaceChildren();
+    grid.append(copyCard('ONVIF URL', cfg.onvif_url), copyCard('RTSP URL', cfg.rtsp_url));
+    const ports = el('div', 'copy-card');
+    ports.append(el('div', 'copy-card-head', ''), copyRow('Host', cfg.host), copyRow('ONVIF port', String(cfg.onvif_port)), copyRow('RTSP port', String(cfg.rtsp_port)));
+    ports.firstChild.append(el('span', 'copy-label', 'Host / Ports'));
+    grid.append(ports);
+    grid.append(copyCard('Snapshot URL', cfg.snapshot_url));
+    const v = cfg.video || {};
+    const info = el('div', 'copy-card info-card');
+    info.append(el('div', 'copy-card-head', ''));
+    info.firstChild.append(el('span', 'copy-label', 'Stream'));
+    const chips = el('div', 'meta-chips');
+    [v.codec, v.width + '\u00d7' + v.height, v.fps + ' fps', 'Path ' + cfg.stream_path, onvifLoginChip(cfg)].forEach((t) => chips.append(el('span', 'badge src-badge', t)));
+    info.append(chips);
+    grid.append(info);
+
+    const tabs = $('#nvrPresetTabs');
+    tabs.replaceChildren();
+    const order = cfg.preset_order || [];
+    if (!order.includes(nvr.preset)) nvr.preset = order[0] || 'blueiris';
+    order.forEach((id) => {
+      const preset = cfg.presets[id];
+      if (!preset) return;
+      const b = el('button', id === nvr.preset ? 'active' : '', preset.label);
+      b.type = 'button';
+      b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', id === nvr.preset ? 'true' : 'false');
+      b.addEventListener('click', () => { nvr.preset = id; renderGeneric(); });
+      tabs.append(b);
+    });
+    const body = $('#nvrPreset');
+    body.replaceChildren(presetBody(cfg.presets[nvr.preset]));
+  }
+
+  function renderBlueIrisCameras() {
+    const host = $('#biCameras');
+    host.replaceChildren();
+    if (!nvr.configs.length) {
+      host.append(el('p', 'hint', 'No cameras yet. Add one on the Cameras page.'));
+      return;
+    }
+    const matches = new Map(((nvr.check && nvr.check.matches) || []).map((m) => [m.camera_id, m]));
+    nvr.configs.forEach((cfg) => {
+      const card = el('article', 'card nvr-card');
+      const head = el('div', 'card-head');
+      head.append(el('h3', 'card-name', cfg.name || 'Camera'));
+      const match = matches.get(cfg.id);
+      if (match) {
+        head.append(el('span', 'badge keychain saved', 'In Blue Iris as ' + (match.short || match.name) + ' (by ' + match.matched_by + ')'));
+      } else if (nvr.check && nvr.check.ok) {
+        head.append(el('span', 'badge keychain unsaved', 'Not in Blue Iris yet'));
+      }
+      card.append(head);
+      if (cfg.note) card.append(el('div', 'banner pending nvr-note', cfg.note));
+      const preset = cfg.presets.blueiris;
+      const rows = el('div', 'nvr-rows');
+      preset.fields.forEach((f) => rows.append(copyRow(f.label, f.value, true)));
+      card.append(rows);
+      const details = el('details', 'nvr-details');
+      details.append(el('summary', '', 'Steps in Blue Iris'), stepsList(preset.steps));
+      card.append(details);
+      host.append(card);
+    });
+  }
+
+  function renderBlueIrisStatus() {
+    const box = $('#biStatus');
+    const result = nvr.check;
+    if (!result || !result.ok) { box.hidden = true; box.replaceChildren(); return; }
+    box.hidden = false;
+    box.replaceChildren();
+    const head = el('div', 'nvr-status-head');
+    head.append(el('span', 'status-dot running'));
+    const server = result.server || {};
+    head.append(el('strong', '', server.name || 'Blue Iris'));
+    if (server.version) head.append(el('span', 'badge', 'v' + server.version));
+    head.append(el('span', 'badge', result.camera_count + ' camera' + (result.camera_count === 1 ? '' : 's')));
+    const found = (result.matches || []).length;
+    head.append(el('span', 'badge keychain ' + (found ? 'saved' : 'unsaved'), found + ' of yours detected'));
+    box.append(head);
+    if ((result.cameras || []).length) {
+      const matched = new Set((result.matches || []).map((m) => m.short));
+      const list = el('div', 'meta-chips');
+      result.cameras.forEach((c) => {
+        const chip = el('span', 'badge src-badge' + (matched.has(c.short) ? ' hit' : ''), c.short + (c.ip ? ' \u00b7 ' + c.ip : ''));
+        chip.title = c.name || c.short;
+        list.append(chip);
+      });
+      box.append(list);
+    }
+    if (result.partial) box.append(el('p', 'hint', 'Some camera addresses could not be read in time, so matching may be incomplete.'));
+  }
+
+  function renderNvr() {
+    renderGeneric();
+    renderBlueIrisCameras();
+    renderBlueIrisStatus();
+  }
+
+  function renderBlueIris(force) {
+    const b = state.blueiris || {};
+    // Typed-but-unsaved values are never overwritten by a background refresh.
+    if (force || !nvr.biDirty) {
+      $('#biHost').value = b.host || '';
+      $('#biUser').value = b.username || '';
+      $('#biHttps').checked = !!b.use_https;
+      $('#biVerify').checked = b.verify_tls !== false;
+      nvr.biDirty = false;
+    }
+    $('#biVerifyWrap').hidden = !$('#biHttps').checked;
+    $('#biPassword').placeholder = b.has_password ? 'Saved in Keychain \u2014 leave blank to keep' : 'Blue Iris password';
+    const badge = $('#biPwBadge');
+    badge.textContent = b.has_password ? 'In Keychain' : 'Not saved';
+    badge.className = 'badge keychain ' + (b.has_password ? 'saved' : 'unsaved');
+  }
+
+  function biBody() {
+    return {
+      host: $('#biHost').value.trim(),
+      username: $('#biUser').value.trim(),
+      password: $('#biPassword').value,
+      use_https: $('#biHttps').checked,
+      verify_tls: $('#biVerify').checked,
+    };
+  }
+
+  function showBiResult(message, ok, pending) {
+    const banner = $('#biResult');
+    banner.textContent = message;
+    banner.className = 'banner ' + (pending ? 'pending' : ok ? 'ok' : 'error');
+    banner.hidden = false;
+  }
+
+  async function saveBlueIris(event) {
+    if (event) event.preventDefault();
+    const result = await run(() => api('/api/nvr/blueiris/config', { method: 'POST', body: biBody() }), 'Blue Iris settings saved');
+    if (result) {
+      resetSecretFields();
+      $('#biPassword').value = '';
+      state.blueiris = result;
+      nvr.biDirty = false;
+      renderBlueIris(true);
+    }
+  }
+
+  async function testBlueIris() {
+    const button = $('#biTest');
+    button.disabled = true;
+    const original = button.textContent;
+    button.textContent = 'Testing\u2026';
+    showBiResult('Contacting Blue Iris\u2026', false, true);
+    try {
+      const result = await api('/api/nvr/blueiris/test', { method: 'POST', body: biBody() });
+      nvr.check = result.ok ? result : null;
+      showBiResult(result.message, result.ok);
+    } catch (err) {
+      nvr.check = null;
+      showBiResult(err.message, false);
+    } finally {
+      button.disabled = false;
+      button.textContent = original;
+      renderNvr();
+    }
+  }
+
+  // ---------- ONVIF camera credentials ----------
+  // All text is set with textContent. The saved password is never sent to the page: only whether one exists.
+  const oc = { dirty: false };
+
+  function onvifLoginChip(cfg) {
+    const c = cfg.credentials || {};
+    return 'ONVIF ' + (c.username || 'admin') + ' / ' + (c.using_default_password === false ? 'your password' : 'admin');
+  }
+
+  function renderCredHints() {
+    const c = state.onvifCreds || {};
+    const user = c.username || 'admin';
+    $$('[data-cred-hint]').forEach((node) => {
+      node.replaceChildren();
+      node.append(document.createTextNode('ONVIF camera login: '));
+      node.append(el('code', '', user + ' / ' + (c.has_custom_password ? 'your ONVIF password' : 'admin')));
+      node.append(document.createTextNode(c.has_custom_password ? ' (custom password) \u00b7 ' : ' (default) \u00b7 '));
+      const link = el('button', 'cred-link', 'Edit in Settings');
+      link.type = 'button';
+      link.addEventListener('click', () => { showView('settings'); const f = $('#ocUsername'); if (f) f.focus(); });
+      node.append(link);
+    });
+  }
+
+  function renderOnvifCreds(force) {
+    const c = state.onvifCreds || {};
+    const user = $('#ocUsername');
+    const pass = $('#ocPassword');
+    if (!user) return;
+    if (force || (!oc.dirty && document.activeElement !== user)) user.value = c.username || 'admin';
+    if (force || !oc.dirty) $('#ocRequire').checked = !!c.require_auth;
+    pass.placeholder = c.has_custom_password ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (saved in Keychain)' : 'admin (default)';
+    const badge = $('#ocBadge');
+    badge.textContent = c.has_custom_password ? 'Custom password in Keychain' : 'Default admin / admin';
+    badge.className = 'badge keychain ' + (c.has_custom_password ? 'saved' : 'unsaved');
+    renderCredHints();
+  }
+
+  function showOcStatus(message, ok) {
+    const node = $('#ocStatus');
+    node.textContent = message || '';
+    node.className = 'oc-status' + (message ? (ok ? ' ok' : ' error') : '');
+  }
+
+  async function saveOnvifCreds(body, okMessage) {
+    showOcStatus('Saving\u2026', true);
+    try {
+      const result = await api('/api/settings/onvif-credentials', { method: 'POST', body });
+      state.onvifCreds = result || {};
+      oc.dirty = false;
+      resetSecretFields();
+      $('#ocPassword').value = '';
+      renderOnvifCreds(true);
+      showOcStatus(okMessage, true);
+      toast(okMessage);
+    } catch (err) {
+      showOcStatus(err.message || String(err), false);
+    }
+  }
+
+  function wireOnvifCreds() {
+    $('#onvifCredsForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const body = { username: $('#ocUsername').value.trim(), require_auth: $('#ocRequire').checked };
+      const typed = $('#ocPassword').value;
+      if (typed) body.password = typed;
+      saveOnvifCreds(body, 'ONVIF credentials saved');
+    });
+    $('#ocReset').addEventListener('click', () => saveOnvifCreds({ reset_default: true }, 'ONVIF credentials reset to admin / admin'));
+    ['#ocUsername', '#ocPassword', '#ocRequire'].forEach((sel) => {
+      $(sel).addEventListener('input', () => { oc.dirty = true; });
+      $(sel).addEventListener('change', () => { oc.dirty = true; });
+    });
+  }
+
+  // ---------- logs ----------
+  const ERROR_RE = /error|fail|could not|stopped:|quit|refused|missing|not added|timed out/i;
+  let logsDirty = true;
+
+  function addLog(line) {
+    logs.push(line);
+    if (logs.length > MAX_LOGS) logs.splice(0, logs.length - MAX_LOGS);
+    logsDirty = true;
+    if ($('#view-logs').classList.contains('active')) scheduleLogRender();
+  }
+
+  let logRenderQueued = false;
+  function scheduleLogRender() {
+    if (logRenderQueued) return;
+    logRenderQueued = true;
+    requestAnimationFrame(() => { logRenderQueued = false; renderLogs(); });
+  }
+
+  function populateCameraFilter() {
+    const select = $('#logFilter');
+    const keep = select.value;
+    const names = state.cameras.map((c) => c.name);
+    const existing = $$('option[data-camera]', select).map((o) => o.value.slice(4));
+    if (names.join('\u0000') === existing.join('\u0000')) return;
+    $$('option[data-camera]', select).forEach((o) => o.remove());
+    for (const name of names) {
+      const opt = el('option', null, name);
+      opt.value = 'cam:' + name;
+      opt.dataset.camera = '1';
+      select.append(opt);
+    }
+    if ($$('option', select).some((o) => o.value === keep)) select.value = keep;
+  }
+
+  function renderLogs(force) {
+    if (!force && !logsDirty) return;
+    logsDirty = false;
+    const view = $('#logView');
+    const query = $('#logSearch').value.trim().toLowerCase();
+    const filter = $('#logFilter').value;
+    const names = state.cameras.map((c) => c.name);
+    const lines = logs.filter((line) => {
+      if (query && !line.toLowerCase().includes(query)) return false;
+      if (filter === 'errors') return ERROR_RE.test(line);
+      if (filter === 'camera') return names.some((n) => line.startsWith(n));
+      if (filter.startsWith('cam:')) return line.startsWith(filter.slice(4));
+      return true;
+    });
+    const frag = document.createDocumentFragment();
+    for (const line of lines) {
+      const row = el('div', 'log-line' + (ERROR_RE.test(line) ? ' err' : ''), line);
+      frag.append(row);
+    }
+    view.replaceChildren(frag);
+    const count = $('#logCount');
+    if (count) count.textContent = lines.length + ' of ' + logs.length + ' lines';
+    if ($('#autoScroll').checked) view.scrollTop = view.scrollHeight;
+  }
+
+  // ---------- settings ----------
+  function renderSettings() {
+    $('#openAtLogin').checked = !!state.settings.open_at_login;
+    $('#startOnOpen').checked = !!state.settings.start_on_open;
+  }
+
+  async function saveSetting(key, input) {
+    const result = await run(() => api('/api/settings', { method: 'POST', body: { [key]: input.checked } }), 'Setting saved');
+    if (result) { state.settings = result; } else { input.checked = !input.checked; }
+  }
+
+  // ---------- software updates ----------
+  // Everything from the feed (version, notes, dates) is untrusted text: it only ever goes through textContent.
+  const upd = { status: null, checking: false, dismissed: '', poll: null };
+
+  function fmtWhen(epoch) {
+    if (!epoch) return 'never';
+    const d = new Date(epoch * 1000);
+    return isNaN(d) ? 'never' : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  }
+  function fmtDate(iso) {
+    const d = new Date(iso || '');
+    return isNaN(d) ? '' : 'Published ' + d.toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' });
+  }
+  const vlabel = (v) => 'v' + String(v || '').replace(/^[vV]/, '');
+
+  function setUpdStatus(kind, text) {
+    const box = $('#updStatus');
+    if (!box) return;
+    box.className = 'upd-status' + (kind ? ' ' + kind : '');
+    $('#updStatusText').textContent = text;
+  }
+
+  function latestUpdate() { return upd.status && upd.status.latest; }
+  function updateAvailable() {
+    const l = latestUpdate();
+    return !!(l && l.status === 'update_available');
+  }
+
+  function renderUpdateStatusLine() {
+    if (upd.checking) return;
+    const l = latestUpdate();
+    if (!l) { setUpdStatus('', 'Not checked yet.'); return; }
+    if (l.status === 'up_to_date') setUpdStatus('ok', l.message || 'You are up to date.');
+    else if (l.status === 'update_available') setUpdStatus('available', l.message || 'An update is available.');
+    else if (l.status === 'no_releases') setUpdStatus('', l.message || 'No public releases published yet.');
+    else setUpdStatus('error', l.message || 'The update check failed.');
+  }
+
+  function renderUpdates() {
+    const s = upd.status;
+    if (!s || !$('#updCheck')) return;
+    $('#updVersion').textContent = 'Version ' + s.current_version;
+    $('#updLastChecked').textContent = fmtWhen(s.last_update_check);
+    $('#autoCheckUpdates').checked = !!s.auto_check_updates;
+    const feed = $('#updFeedUrl');
+    if (document.activeElement !== feed) feed.value = s.update_feed_url || '';
+    if (s.update_feed_url && !upd.feedShown) { $('#updFeedDetails').open = true; upd.feedShown = true; }
+    $('#updCheck').disabled = upd.checking;
+    $('#updCheck').textContent = upd.checking ? 'Checking\u2026' : 'Check for Updates';
+    renderUpdateStatusLine();
+    renderUpdateBanner();
+    renderUpdateModal();
+    managePoll();
+  }
+
+  function renderUpdateBanner() {
+    const l = latestUpdate();
+    const show = updateAvailable() && !l.skipped && l.eligible !== false && upd.dismissed !== l.latest_version;
+    $('#updateBanner').hidden = !show;
+    if (show) {
+      $('#updateBannerText').textContent = 'Browser2ONVIF ' + vlabel(l.latest_version) + ' is available (you have ' +
+        vlabel(l.current_version) + ').';
+    }
+  }
+
+  function renderUpdateModal() {
+    const l = latestUpdate();
+    const modal = $('#updateModal');
+    if (!modal.classList.contains('open') || !l) return;
+    const dl = (upd.status && upd.status.download) || { state: 'idle' };
+    $('#updVersions').textContent = vlabel(l.current_version) + ' \u2192 ' + vlabel(l.latest_version);
+    $('#updPublished').textContent = fmtDate(l.published_at);
+    $('#updateNotes').textContent = l.release_notes || 'No release notes were provided for this version.';
+
+    let warn = '';
+    if (l.macos_compatible === false) warn = 'This release needs macOS ' + l.min_macos_version + ' or newer.';
+    else if (l.eligible === false) warn = 'This release was published after your update period ended.';
+    else if (dl.state === 'error' && dl.message) warn = dl.message;
+    else if (!l.download_url) warn = 'This release has no installer to download here. Use View Release Page.';
+    $('#updateWarn').hidden = !warn;
+    $('#updateWarn').textContent = warn;
+
+    const busy = dl.state === 'downloading';
+    const done = dl.state === 'done' && dl.version === l.latest_version;
+    const canDownload = !!l.download_url && l.macos_compatible !== false && l.eligible !== false;
+    const prog = $('#updateProgress');
+    prog.hidden = !busy;
+    if (busy) {
+      const bar = $('#updateProgressBar');
+      bar.classList.toggle('indeterminate', !dl.total);
+      bar.style.width = dl.total ? Math.min(100, dl.percent || 0) + '%' : '';
+      const mb = (n) => (n / 1048576).toFixed(1) + ' MB';
+      $('#updateProgressText').textContent = dl.total ? mb(dl.bytes || 0) + ' of ' + mb(dl.total) + ' (' + (dl.percent || 0) + '%)'
+        : mb(dl.bytes || 0) + ' downloaded\u2026';
+    }
+    const badge = $('#updateVerified');
+    badge.hidden = !done;
+    if (done) {
+      badge.classList.toggle('unverified', !dl.verified);
+      badge.textContent = dl.verified ? '\u2713 SHA-256 verified' : 'Downloaded \u2014 no checksum published, not verified';
+    }
+    const dlBtn = $('#updateDownload');
+    dlBtn.hidden = done;
+    dlBtn.disabled = busy || !canDownload;
+    dlBtn.textContent = busy ? 'Downloading\u2026' : 'Download & Verify (.dmg)';
+    $('#updateOpen').hidden = !done;
+    $('#updateSkip').disabled = busy;
+  }
+
+  function openUpdateModal() {
+    if (!updateAvailable()) return;
+    $('#updateModal').classList.add('open');
+    renderUpdateModal();
+  }
+  function closeUpdateModal() { $('#updateModal').classList.remove('open'); }
+
+  function managePoll() {
+    const busy = upd.status && upd.status.download && upd.status.download.state === 'downloading';
+    if (busy && !upd.poll) upd.poll = setInterval(loadUpdateStatus, 700);
+    if (!busy && upd.poll) { clearInterval(upd.poll); upd.poll = null; }
+  }
+
+  async function loadUpdateStatus() {
+    try {
+      upd.status = await api('/api/updates/status');
+      renderUpdates();
+    } catch (_) { /* the connection banner already reports a lost engine */ }
+  }
+
+  async function checkUpdates(manual) {
+    if (upd.checking) return;
+    upd.checking = true;
+    renderUpdates();
+    setUpdStatus('checking', 'Checking for updates\u2026');
+    try {
+      const result = await api('/api/updates/check', { method: 'POST' });
+      upd.checking = false;
+      await loadUpdateStatus();
+      if (manual) {
+        if (result.status === 'update_available') openUpdateModal();
+        else toast(result.message || 'Checked for updates.', result.status === 'error' ? 'error' : undefined);
+      }
+    } catch (err) {
+      upd.checking = false;
+      renderUpdates();
+      setUpdStatus('error', err.message || 'The update check failed.');
+      if (manual) toast(err.message || 'The update check failed.', 'error');
+    }
+  }
+
+  async function saveUpdateSettings(body, okMessage) {
+    const result = await run(() => api('/api/updates/settings', { method: 'POST', body }), okMessage);
+    if (result) { upd.status = result; renderUpdates(); }
+    return result;
+  }
+
+  async function startUpdateDownload() {
+    const result = await run(() => api('/api/updates/download', { method: 'POST' }));
+    await loadUpdateStatus();
+    return result;
+  }
+
+  // The native "Check for Updates\u2026" menu item calls this.
+  window.triggerCheckForUpdates = function () {
+    if (!token || !$('#updCheck')) return Promise.resolve();
+    showView('settings');
+    return checkUpdates(true);
+  };
+
+  function wireUpdates() {
+    $('#updCheck').addEventListener('click', () => checkUpdates(true));
+    $('#autoCheckUpdates').addEventListener('change', async (e) => {
+      const input = e.target;
+      const done = await saveUpdateSettings({ auto_check_updates: input.checked }, 'Setting saved');
+      if (!done) input.checked = !input.checked;
+    });
+    $('#updFeedSave').addEventListener('click', () => saveUpdateSettings({ update_feed_url: $('#updFeedUrl').value.trim() }, 'Update feed saved'));
+    $('#updFeedReset').addEventListener('click', async () => {
+      $('#updFeedUrl').value = '';
+      await saveUpdateSettings({ update_feed_url: '' }, 'Using the default update feed');
+    });
+    $('#updFeedUrl').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#updFeedSave').click(); } });
+    $('#updateBannerView').addEventListener('click', openUpdateModal);
+    $('#updateBannerDismiss').addEventListener('click', () => {
+      const l = latestUpdate();
+      if (l) upd.dismissed = l.latest_version;
+      renderUpdateBanner();
+    });
+    $('#updateClose').addEventListener('click', closeUpdateModal);
+    $('#updateModal').addEventListener('mousedown', (e) => { if (e.target.id === 'updateModal') closeUpdateModal(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && $('#updateModal').classList.contains('open')) closeUpdateModal();
+    });
+    $('#updateDownload').addEventListener('click', startUpdateDownload);
+    $('#updateOpen').addEventListener('click', () => run(() => api('/api/updates/open', { method: 'POST', body: { target: 'dmg' } }), 'Opening the installer'));
+    $('#updatePage').addEventListener('click', () => run(() => api('/api/updates/open', { method: 'POST', body: { target: 'release_page' } })));
+    $('#updateSkip').addEventListener('click', async () => {
+      const l = latestUpdate();
+      if (!l) return;
+      const done = await saveUpdateSettings({ skipped_version: l.latest_version }, 'Skipping ' + vlabel(l.latest_version));
+      if (done) closeUpdateModal();
+    });
+    setInterval(loadUpdateStatus, 5 * 60 * 1000);   // picks up a background daily check on a long-running app
+  }
+
+  // ---------- build expiry (alpha / beta test builds) ----------
+  // Release builds never expire. Every string shown here goes through textContent.
+  const expiry = { overlayDismissed: false };
+  const CHANNEL_LABEL = { release: 'Release', beta: 'Beta', alpha: 'Alpha' };
+  const channelLabel = (c) => CHANNEL_LABEL[c] || CHANNEL_LABEL.release;
+
+  function fmtExpiry(iso) {
+    const d = new Date(iso || '');
+    return isNaN(d) ? '' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
+  }
+  const dayWord = (n) => n + (n === 1 ? ' day' : ' days');
+
+  function renderBuildExpiry() {
+    const b = state.buildExpiry || {};
+    const channel = CHANNEL_LABEL[b.channel] ? b.channel : 'release';
+    const name = channel;   // "beta" / "alpha" inside a sentence
+    // Settings -> Software Updates: which build this is, and when it expires.
+    const badge = $('#updBuildChannel');
+    if (badge) {
+      badge.textContent = channelLabel(channel);
+      let line = 'Never expires';
+      if (b.expires_at) {
+        const when = fmtExpiry(b.expires_at);
+        line = b.expired ? 'Expired ' + when : 'Expires ' + when + (typeof b.days_remaining === 'number' ? ' (' + dayWord(b.days_remaining) + ' left)' : '');
+      }
+      $('#updBuildExpiry').textContent = line;
+    }
+    // Warning (<= 7 days left) or expired banner
+    const banner = $('#expiryBanner');
+    const showBanner = !!(b.expired || b.warning);
+    banner.hidden = !showBanner;
+    banner.classList.toggle('expired', !!b.expired);
+    if (showBanner) {
+      $('#expiryBannerText').textContent = b.expired
+        ? 'This ' + name + ' build has expired. Cameras will not start until you update. Your cameras and settings are safe.'
+        : 'This ' + name + ' build expires in ' + dayWord(b.days_remaining) + ' \u2014 Check for Updates to stay current.';
+    }
+    // Expired: a friendly card over the dashboard until it is dismissed (the sidebar stays usable once it is)
+    const overlay = $('#expiredOverlay');
+    const showOverlay = !!b.expired && !expiry.overlayDismissed;
+    overlay.hidden = !showOverlay;
+    if (showOverlay) {
+      $('#expiredTitle').textContent = 'This ' + name + ' build has expired';
+      $('#expiredText').textContent = b.message || ('This ' + name + ' build has expired. Please check for updates to download a newer version.');
+    }
+  }
+
+  function wireBuildExpiry() {
+    const check = () => { if (window.triggerCheckForUpdates) window.triggerCheckForUpdates(); };
+    $('#expiryBannerCheck').addEventListener('click', check);
+    $('#expiredCheck').addEventListener('click', check);   // the update modal (z-index above the overlay) opens on top
+    $('#expiredDismiss').addEventListener('click', () => {
+      expiry.overlayDismissed = true;
+      renderBuildExpiry();
+      showView('settings');
+    });
+  }
+
+  // ---------- platform wording (Windows build) ----------
+  let platformApplied = false;
+  function applyPlatform(info) {
+    if (!info || info.os !== 'windows' || platformApplied) return;
+    platformApplied = true;
+    document.documentElement.dataset.platform = 'windows';
+    const swaps = [[/macOS Keychain/g, 'Windows Credential Manager'], [/Mac app window/g, 'app window'],
+                   [/this Mac/g, 'this PC'], [/Follow macOS/g, 'Follow Windows'], [/your Mac password/g, 'administrator rights']];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      let text = node.nodeValue;
+      for (const [re, to] of swaps) text = text.replace(re, to);
+      if (text !== node.nodeValue) node.nodeValue = text;
+    }
+    const foot = document.getElementById('settingsFootnote');
+    if (foot) {
+      foot.textContent = info.dedicated_ip_hint ||
+        'Running as administrator: dedicated camera addresses are added with netsh. Window and Display cameras need no extra permission on Windows.';
+    }
+  }
+
+  // ---------- state sync ----------
+  function applyState(data, initial) {
+    if (!data) return;
+    applyPlatform(data.platform);
+    state.cameras = data.cameras || [];
+    state.settings = data.settings || {};
+    state.unifi = data.unifi || {};
+    state.blueiris = data.blueiris || {};
+    state.onvifCreds = data.onvif_credentials || {};
+    state.buildExpiry = data.build_expiry || {};
+    renderBuildExpiry();
+    renderCameras();
+    renderSettings();
+    renderUnifi(initial);
+    renderBlueIris(initial);
+    renderOnvifCreds(initial);
+    if ($('#view-nvrs').classList.contains('active')) loadNvrConfigs(false);
+    updatePreviewMeta();
+    populateCameraFilter();
+    if (initial && Array.isArray(data.logs)) {
+      logs.length = 0;
+      data.logs.forEach((l) => logs.push(l));
+      logsDirty = true;
+      renderLogs();
+    }
+  }
+
+  async function refresh(initial) {
+    try {
+      applyState(await api('/api/state'), initial === true);
+      setConnection(true);
+    } catch (err) {
+      setConnection(false, err.message);
+    }
+  }
+
+  function setConnection(ok, why) {
+    document.body.classList.toggle('disconnected', !ok);
+    const banner = $('#connBanner');
+    if (banner) {
+      banner.hidden = ok;
+      if (!ok) banner.textContent = 'Lost connection to the Browser2ONVIF engine' + (why ? ' (' + why + ')' : '') + '. Retrying\u2026';
+    }
+  }
+
+  function connectEvents() {
+    if (!window.EventSource) { setInterval(refresh, 2000); return; }
+    const es = new EventSource('/api/events?token=' + encodeURIComponent(token));
+    es.addEventListener('state', (e) => { try { applyState(JSON.parse(e.data), false); setConnection(true); } catch (_) { /* ignore */ } });
+    es.addEventListener('logs_cleared', () => { logs.length = 0; renderLogs(true); });
+    es.addEventListener('log', (e) => { try { addLog(JSON.parse(e.data).line); } catch (_) { /* ignore */ } });
+    es.addEventListener('update', () => loadUpdateStatus());
+    es.addEventListener('update_download', () => loadUpdateStatus());
+    es.onerror = () => setConnection(false);
+    es.onopen = () => setConnection(true);
+  }
+
+  // ---------- wiring ----------
+  function wire() {
+    $$('[data-view]').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));
+    ['#sidebarAdd', '#addCamera', '#emptyAdd'].forEach((sel) => { const b = $(sel); if (b) b.addEventListener('click', () => openModal(null)); });
+    $('#startAll').addEventListener('click', () => run(() => api('/api/cameras/start-all', { method: 'POST' }), 'Starting all cameras'));
+    $('#stopAll').addEventListener('click', () => run(() => api('/api/cameras/stop-all', { method: 'POST' }), 'Stopping all cameras'));
+
+    $('#cameraForm').addEventListener('submit', saveModal);
+    $('#camCancel').addEventListener('click', closeModal);
+    $$('[data-source]').forEach((b) => b.addEventListener('click', () => setSource(b.dataset.source)));
+    $('#capRefresh').addEventListener('click', loadSources);
+    $('#capGrant').addEventListener('click', grantPermission);
+    $('#cameraModal').addEventListener('mousedown', (e) => { if (e.target.id === 'cameraModal') closeModal(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && $('#previewModal').classList.contains('open')) { closePreview(); return; }
+      if (e.key === 'Escape' && $('#cameraModal').classList.contains('open')) closeModal();
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n' && !$('#cameraModal').classList.contains('open')) { e.preventDefault(); openModal(null); }
+    });
+
+    $('#unifiForm').addEventListener('submit', saveUnifi);
+    $('#unifiCheck').addEventListener('click', checkUnifi);
+    $('#unifiResetPin').addEventListener('click', resetUnifiPin);
+
+    $$('[data-nvr-tab]').forEach((b) => b.addEventListener('click', () => setNvrTab(b.dataset.nvrTab)));
+    $('#biForm').addEventListener('submit', saveBlueIris);
+    $('#biTest').addEventListener('click', testBlueIris);
+    ['#biHost', '#biUser', '#biHttps', '#biVerify'].forEach((sel) => {
+      $(sel).addEventListener('input', () => { nvr.biDirty = true; });
+      $(sel).addEventListener('change', () => { nvr.biDirty = true; });
+    });
+    $('#biHttps').addEventListener('change', () => { $('#biVerifyWrap').hidden = !$('#biHttps').checked; });
+    $('#nvrCamera').addEventListener('change', (e) => { nvr.selected = e.target.value; renderGeneric(); });
+
+    $('#logSearch').addEventListener('input', () => renderLogs(true));
+    $('#logFilter').addEventListener('change', () => renderLogs(true));
+    $('#autoScroll').addEventListener('change', () => { if ($('#autoScroll').checked) renderLogs(true); });
+    $('#clearLogs').addEventListener('click', async () => {
+      const done = await run(() => api('/api/logs/clear', { method: 'POST' }), 'Logs cleared');
+      if (done) { logs.length = 0; renderLogs(true); }
+    });
+    $$('[data-toggle]').forEach((btn) => btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      const input = document.getElementById(btn.dataset.toggle);
+      if (!input) return;
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+      const what = btn.dataset.toggle === 'unifiKey' ? 'API key' : 'password';
+      btn.setAttribute('aria-label', (show ? 'Hide ' : 'Show ') + what);
+      btn.title = (show ? 'Hide ' : 'Show ') + what;
+      input.focus();
+    }));
+    $$('[data-theme-choice]').forEach((b) => b.addEventListener('click', () => {
+      const mode = applyTheme(b.dataset.themeChoice);
+      toast('Appearance: ' + mode.charAt(0).toUpperCase() + mode.slice(1));
+    }));
+    $('#previewClose').addEventListener('click', closePreview);
+    $('#previewModal').addEventListener('mousedown', (e) => { if (e.target.id === 'previewModal') closePreview(); });
+    $('#copyLogs').addEventListener('click', () => copyText($$('#logView .log-line').map((n) => n.textContent).join('\n'), 'Logs'));
+
+    $('#openAtLogin').addEventListener('change', (e) => saveSetting('open_at_login', e.target));
+    $('#startOnOpen').addEventListener('change', (e) => saveSetting('start_on_open', e.target));
+    wireUpdates();
+    wireBuildExpiry();
+    wireOnvifCreds();
+  }
+
+  document.addEventListener('DOMContentLoaded', async () => {
+    if (!token) { setConnection(false, 'no access token; reopen from the app'); return; }
+    wire();
+    applyTheme(readTheme(), false);
+    showView('cameras');
+    await refresh(true);
+    loadUpdateStatus();
+    connectEvents();
+    setInterval(refreshSnapshots, 1500);
+    refreshSnapshots();
+  });
+})();

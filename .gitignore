@@ -1,0 +1,30 @@
+# local config / secrets (live in ~/Library/Application Support/Browser2ONVIF)
+cameras.json
+*.local.json
+.env
+# backups, logs, archives
+*.bak*
+*.log
+*.tgz
+*.zip
+*.tar.gz
+# build output and the bundled app
+Browser2ONVIF.app/
+build/
+dist/
+*.dmg
+*.dmg.sha256
+# python
+.venv/
+venv/
+__pycache__/
+*.pyc
+# macOS
+.DS_Store
+# large vendored binaries: keep out of git (get a static macOS arm64 ffmpeg and put it at vendor/ffmpeg; build_app.sh bundles it)
+vendor/ffmpeg
+vendor/*.dmg
+
+# Windows build outputs (windows/build_win.ps1)
+/build_info.json
+/vendor/ffmpeg.exe
