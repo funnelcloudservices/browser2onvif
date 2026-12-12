@@ -94,7 +94,8 @@ try:
         cmd = captured["command"]
         ok(not any("remote-allow-origins" in a for a in cmd), f"no --remote-allow-origins (headless={headless})")
         ok("--remote-debugging-address=127.0.0.1" in cmd, f"DevTools pinned to loopback (headless={headless})")
-        ok(("--" in cmd and cmd.index("--") < cmd.index("https://example.com/a")) if headless else "--app=https://example.com/a" in cmd, f"URL after -- / via --app (headless={headless})")
+        ok((cmd[-2:] == ["--", "about:blank"] and not any("example.com" in a for a in cmd)) if headless else "--app=https://example.com/a" in cmd,
+           f"headless starts on about:blank after -- (URL opened over CDP) / desktop via --app (headless={headless})")
         ok(not any(a == "--no-sandbox" for a in cmd), "Chrome sandbox stays enabled")
 finally:
     camera.subprocess.Popen, camera._cleanup_stale_profile_chrome = real_popen, real_cleanup
