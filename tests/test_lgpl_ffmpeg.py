@@ -136,7 +136,7 @@ if yaml:
     ok(writers == ["release"], f"only the release job may write contents ({writers})")
     leaks = [(name, step.get("name")) for name, job in doc["jobs"].items() for step in job["steps"] if "${{" in str(step.get("run", ""))]
     ok(not leaks, f"no expression interpolation inside run: blocks ({leaks})")
-    ok(doc["jobs"]["build-macos"]["runs-on"] == "macos-14", "macOS job runs on the arm64 macos-14 image")
+    ok(doc["jobs"]["build-macos"]["runs-on"] == "macos-latest", "macOS job runs on the arm64 macos-latest image")
     steps = " ".join(str(s.get("run", "")) + str(s.get("uses", "")) for s in doc["jobs"]["build-macos"]["steps"])
     ok("brew install ffmpeg" not in steps and "build_ffmpeg_lgpl.sh" in steps and "verify_ffmpeg_lgpl_macos.sh" in steps and "actions/cache" in steps and "hdiutil attach" in steps, "macOS job builds (cached) and verifies the LGPL ffmpeg, then re-checks the ffmpeg inside the .dmg")
     wsteps = " ".join(str(s.get("run", "")) for s in doc["jobs"]["build-windows"]["steps"])

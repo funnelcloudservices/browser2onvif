@@ -644,7 +644,7 @@ if yaml:
     ok(on["workflow_dispatch"]["inputs"]["channel"]["options"] == ["release", "beta", "alpha"], "workflow_dispatch channel input")
     ok("expires_days" in on["workflow_dispatch"]["inputs"], "workflow_dispatch expires_days input")
     ok(on["push"]["tags"] == ["v*"], "v* tags trigger")
-    ok(wf["jobs"]["build-macos"]["runs-on"] == "macos-14" and wf["jobs"]["build-windows"]["runs-on"] == "windows-latest", "macos-14 (arm64) + windows-latest runners")
+    ok(wf["jobs"]["build-macos"]["runs-on"] == "macos-latest" and wf["jobs"]["build-windows"]["runs-on"] == "windows-latest", "macos-latest (arm64) + windows-latest runners")
     ok(wf["jobs"]["build-macos"]["needs"] == "test" and wf["jobs"]["build-windows"]["needs"] == "test", "both builds gated on tests")
     ok(wf["jobs"]["release"]["needs"] == ["build-macos", "build-windows"] and "refs/tags/v" in wf["jobs"]["release"]["if"], "draft release on tags after both builds")
     ok(wf["permissions"]["contents"] == "read" and wf["jobs"]["release"]["permissions"]["contents"] == "write", "contents: read by default, write only for the release job")
