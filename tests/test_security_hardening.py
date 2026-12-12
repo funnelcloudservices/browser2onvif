@@ -704,7 +704,8 @@ ok(all(not v for v in hits.values()), f"no home paths, personal ids, e-mail addr
 ips = set()
 for f, t in text.items():
     for m in re.finditer(r"(?<![\w.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?![\w.])", t): ips.add(m.group(1))
-allowed_ips = {"127.0.0.1", "0.0.0.0", "239.255.255.250", "255.255.255.0", "255.255.255.255", "192.168.1.1", "192.168.1.50", "1.0.0.0"}
+allowed_ips = {"127.0.0.1", "0.0.0.0", "239.255.255.250", "255.255.255.0", "255.255.255.255", "192.168.1.1", "192.168.1.50", "1.0.0.0",
+               "192.0.2.1", "192.168.1.0", "192.168.1.210"}   # TEST-NET-1 route probe, Docker demo subnet + macvlan IP
 ok(not (ips - allowed_ips), f"only generic IP literals remain ({sorted(ips - allowed_ips)})")
 ok("com.browser2onvif.app" in text[os.path.join(ROOT, "build_app.sh")] and "com.browser2onvif.app" in text[os.path.join(ROOT, "browser2onvif.py")] and app_core.LABEL == "com.browser2onvif.app", "bundle id is com.browser2onvif.app in build_app.sh, app_core.py and browser2onvif.py")
 sh = text[os.path.join(ROOT, "build_app.sh")]

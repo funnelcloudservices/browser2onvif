@@ -30,6 +30,9 @@ def save_secret(account, secret):
     if platform_compat.is_windows():
         import platform_win
         return platform_win.set_secret(account, secret)
+    if platform_compat.linux_runtime():   # Docker / headless Linux: 0600 secrets file in the data folder
+        import secret_store
+        return secret_store.set_secret(account, secret)
     subprocess.run(
         [SECURITY, "delete-generic-password", "-s", SERVICE, "-a", account],
         stdout=subprocess.DEVNULL,
@@ -65,6 +68,9 @@ def load_secret(account):
     if platform_compat.is_windows():
         import platform_win
         return platform_win.get_secret(account)
+    if platform_compat.linux_runtime():
+        import secret_store
+        return secret_store.get_secret(account)
     result = subprocess.run(
         [SECURITY, "find-generic-password", "-s", SERVICE, "-a", account, "-w"],
         stdout=subprocess.PIPE,

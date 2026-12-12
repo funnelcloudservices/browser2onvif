@@ -2,15 +2,21 @@
 
 Turn any live webpage, macOS app window, or Mac display into a virtual **ONVIF / RTSP camera** on macOS — discoverable automatically by **UniFi Protect** and other ONVIF-compatible NVRs.
 
+> [!WARNING]
+> **Alpha Build.** Browser2ONVIF 2.0 is an early, lightly tested alpha, especially the **Windows** and **Docker** builds.
+> Expect rough edges, and please report bugs on GitHub:
+> [github.com/funnelcloudservices/browser2onvif/issues](https://github.com/funnelcloudservices/browser2onvif/issues).
+> Alpha builds expire 30 days after they are built; check for updates to get a newer one.
+
 Whether it's a live weather radar, flight tracker, status dashboard, or a native macOS app window, Browser2ONVIF captures webpages via Chrome DevTools Protocol (CDP) or Mac windows/displays via native **ScreenCaptureKit**, encodes to H.264 RTSP using Apple's hardware **`h264_videotoolbox`** encoder (on Windows: NVENC / QuickSync / AMF, with an OpenH264 software fallback), advertises over WS-Discovery (UDP 3702) and ONVIF, and exposes each camera on its own optional dedicated LAN IP so UniFi Protect adopts it like a real hardware camera.
 
 <p align="center">
   <a href="https://github.com/funnelcloudservices/browser2onvif/releases/latest">
-    <img src="https://img.shields.io/badge/Download_for_macOS-.dmg-0ea5a4?style=for-the-badge&logo=apple&logoColor=white&labelColor=0f172a" alt="Download for macOS (.dmg)" height="44" />
+    <img src="https://img.shields.io/badge/Download_for_macOS-.dmg_(Alpha)-0ea5a4?style=for-the-badge&logo=apple&logoColor=white&labelColor=0f172a" alt="Download for macOS (.dmg Alpha)" height="44" />
   </a>
   &nbsp;&nbsp;
   <a href="https://github.com/funnelcloudservices/browser2onvif/releases/latest">
-    <img src="https://img.shields.io/badge/Download_for_Windows-.exe_(Beta)-0ea5a4?style=for-the-badge&logo=windows&logoColor=white&labelColor=0f172a" alt="Download for Windows (.exe Beta)" height="44" />
+    <img src="https://img.shields.io/badge/Download_for_Windows-.exe_(Alpha)-0ea5a4?style=for-the-badge&logo=windows&logoColor=white&labelColor=0f172a" alt="Download for Windows (.exe Alpha)" height="44" />
   </a>
 </p>
 <p align="center">
@@ -195,7 +201,7 @@ Browser2ONVIF includes a built-in, dependency-free update checker (`updater.py`)
 Proprietary — All Rights Reserved. See [LICENSE](LICENSE).
 
 
-## Windows 10/11 (preview)
+## Windows 10/11 (Alpha)
 
 The same Python engine and web UI run on Windows through a small adapter layer (`platform_compat.py` + `platform_win.py`). macOS behaviour is unchanged.
 
@@ -220,6 +226,27 @@ powershell -ExecutionPolicy Bypass -File windows\build_win.ps1 -Channel beta
 The installer offers a desktop shortcut, Open at sign-in, Windows Firewall rules (UDP 3702 discovery, TCP 8100-8199 ONVIF, TCP 8600-8699 RTSP) and an optional "always run as administrator" switch for dedicated camera IPs. The ONVIF login is still `admin` / `admin` unless you change it in Settings.
 
 GitHub Actions (`.github/workflows/build-release.yml`) runs every test suite, then builds the macOS `.dmg` and the Windows `Setup.exe` (with `.sha256` files) from the same commit. Pushing a `v*` tag also creates a draft GitHub Release with both installers.
+
+## Docker (Alpha)
+
+Browser2ONVIF also runs as a headless container for Unraid, Proxmox, Synology and other Linux hosts
+(`linux/amd64` and `linux/arm64`). Docker mode captures **webpages only** (headless Chromium); App Window and Display
+cameras need the macOS or Windows app.
+
+```bash
+docker compose up -d                                   # bridge + ports: Frigate, Blue Iris, Home Assistant
+docker compose --profile macvlan up -d                 # own LAN IP per container: UniFi Protect
+docker compose exec browser2onvif cat /data/ui-token   # then open http://<docker-host-ip>:8090/?token=<token>
+```
+
+* **UniFi Protect** wants one IP per camera: run one container per Protect camera on a macvlan network (Unraid: br0
+  with a fixed IP). **Frigate / Blue Iris / generic NVRs**: one container, cameras on ports 8600+ (RTSP) and 8100+ (ONVIF).
+* The web UI listens on the LAN (port 8090) only in Docker and always needs the access token (`B2O_UI_TOKEN` or
+  `/data/ui-token`), optionally plus a password (`B2O_UI_PASSWORD`). The macOS and Windows apps stay bound to 127.0.0.1.
+* Settings, logs, Chromium profiles and secrets (0600 `secrets.json`) live in the `/data` volume.
+* GPU encoding: pass `/dev/dri` (Intel / AMD VA-API) or use the NVIDIA runtime; without a GPU it falls back to software H.264.
+
+Full guide with Unraid steps, every environment variable and GPU passthrough: [docs/DOCKER.md](docs/DOCKER.md).
 
 ## Licenses and third-party notices
 

@@ -7,10 +7,17 @@ drives the unchanged backend (camera, discovery, netutil, unifi).
 
     python3 ui_server.py            # handshake line on stdout, for the macOS shell
     python3 ui_server.py --browser  # also open the UI in the default browser
+    python3 ui_server.py --headless # Docker / headless Linux: foreground server, no handshake (docker/entrypoint.py)
+
+Docker (B2O_DOCKER=1) is the only mode that listens beyond loopback: B2O_UI_HOST (default 0.0.0.0) and B2O_UI_PORT
+(default 8090), with a persistent access token (B2O_UI_TOKEN, else /data/ui-token), optional HTTP Basic
+(B2O_UI_PASSWORD), LAN-only Host checks and failed-login throttling. macOS / Windows always bind 127.0.0.1.
 """
 
 import argparse
 import atexit
+import base64
+import ipaddress
 import hashlib
 import hmac
 import json
@@ -62,6 +69,76 @@ LOG_MAX_BYTES = 5 * 1024 * 1024   # rotate browser2onvif.log at 5 MB (one .1 bac
 LOG_LINE_LIMIT = 2000
 REQUEST_TIMEOUT = 30              # seconds an idle/stalled UI connection may hold a thread
 STATE_HEARTBEAT = 10.0            # re-send an unchanged state this often so the UI sees the link is alive
+UI_TOKEN_FILE = "ui-token"        # Docker: the persistent web UI access token in the data folder (0600)
+MIN_TOKEN_LENGTH = 16
+AUTH_FAIL_LIMIT = 10              # Docker: failed logins per client address ...
+AUTH_FAIL_WINDOW = 300.0          # ... within this many seconds before it is told to wait (HTTP 429)
+LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain")
+DOCKER_UPDATE_MESSAGE = ("This is the Docker image. Update it by pulling the newest image: "
+                         "docker compose pull && docker compose up -d (or Unraid: Check for Updates / Apply Update).")
+
+
+def _env_secret(name):
+    """NAME, or the first line of the file NAME_FILE (Docker / Compose secrets). Stripped; '' when unset."""
+    value = os.environ.get(name) or ""
+    path = (os.environ.get(name + "_FILE") or "").strip()
+    if not value and path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                value = handle.readline()
+        except OSError:
+            value = ""
+    return value.strip()
+
+
+def resolve_ui_bind(cli_port=0):
+    """(host, port) for the web UI. Only Docker may listen beyond loopback; macOS / Windows / Linux desktop is
+    always 127.0.0.1 whatever the environment says."""
+    def env_port(default):
+        raw = (os.environ.get("B2O_UI_PORT") or "").strip()
+        if raw:
+            if not raw.isdigit() or not 1 <= int(raw) <= 65535:
+                raise ValueError("B2O_UI_PORT must be a TCP port number (1-65535).")
+            return int(raw)
+        return default
+    if platform_compat.is_docker():
+        host = (os.environ.get("B2O_UI_HOST") or "").strip() or "0.0.0.0"
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            raise ValueError("B2O_UI_HOST must be an IP address such as 0.0.0.0 or 192.168.1.50.") from None
+        return host, cli_port or env_port(platform_compat.DEFAULT_UI_PORT)
+    if platform_compat.linux_runtime():
+        return "127.0.0.1", cli_port or env_port(platform_compat.DEFAULT_UI_PORT)
+    return "127.0.0.1", cli_port
+
+
+def load_ui_token():
+    """Docker: B2O_UI_TOKEN (or _FILE), else a random token kept 0600 in the data folder across restarts."""
+    supplied = _env_secret("B2O_UI_TOKEN")
+    if supplied:
+        if len(supplied) < MIN_TOKEN_LENGTH:
+            raise ValueError(f"B2O_UI_TOKEN must be at least {MIN_TOKEN_LENGTH} characters.")
+        return supplied, "B2O_UI_TOKEN"
+    path = os.path.join(app_core.support_dir(), UI_TOKEN_FILE)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            saved = handle.read().strip()
+        if len(saved) >= MIN_TOKEN_LENGTH:
+            os.chmod(path, 0o600)
+            return saved, path
+    except OSError:
+        pass
+    token = secrets.token_urlsafe(32)
+    temp = f"{path}.{os.getpid()}.tmp"
+    descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(token + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, path)
+    os.chmod(path, 0o600)
+    return token, path
 
 
 def _text(value, limit=200):
@@ -95,6 +172,7 @@ def source_target(spec):
 
 class Controller:
     """Everything the Tk App class did, minus the widgets."""
+    echo_stdout = False   # Docker / headless: log lines also go to stdout for "docker logs"
 
     def __init__(self):
         self.lock = threading.RLock()
@@ -156,6 +234,11 @@ class Controller:
         text = "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in str(text))[:LOG_LINE_LIMIT]
         self.logs.append(text)
         self._write_log_line(text)
+        if self.echo_stdout:
+            try:
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}", flush=True)
+            except (OSError, ValueError):
+                pass
         self.publish("log", {"line": text})
 
     def publish(self, event, payload):
@@ -223,7 +306,8 @@ class Controller:
                 "rtsp_url": runtime.rtsp_url if live else "",
                 "frames": runtime.frames if runtime else 0,
                 "has_frame": bool(runtime and runtime.latest_jpeg and state == "running"),
-                "ports": {"onvif": 8100 + index, "rtsp": 8600 + index, "cdp": 9300 + index},
+                "ports": {"onvif": platform_compat.port_base("onvif", 8100) + index,
+                          "rtsp": platform_compat.port_base("rtsp", 8600) + index, "cdp": 9300 + index},
             })
         data = {
             "cameras": items,
@@ -260,6 +344,8 @@ class Controller:
         kind = body.get("source_type") or "webpage"
         if kind not in camera.SOURCE_TYPES:
             raise ValueError("Source type must be webpage, window, or display.")
+        if kind != "webpage" and platform_compat.linux_runtime():
+            raise ValueError(camera.DOCKER_SCREEN_MESSAGE)
         if kind != "webpage":
             return Controller.clean_screen_spec(body, kind, camera_id)
         name = _text(body.get("name"), 100)
@@ -481,6 +567,13 @@ class Controller:
             iface, primary = netutil.primary_interface()
             assignments = {}
             wanted = [spec for spec in pending if spec.get("dedicated_ip", True)]
+            if platform_compat.linux_runtime():
+                # Docker / headless Linux: never add host IP aliases. Cameras share one address on their own ports.
+                advertised = netutil.advertise_ip()
+                primary = advertised or primary
+                if wanted and len(self.cameras()) > 1 and platform_compat.is_docker():
+                    self.log(platform_compat.DOCKER_IP_HINT)
+                wanted = []
             if wanted and primary:
                 addresses = netutil.reusable_addresses(iface, primary, len(wanted))
                 need = len(wanted) - len(addresses)
@@ -505,8 +598,8 @@ class Controller:
                     owns = spec["id"] in assignments
                     index = order.get(spec["id"], 0)
                     runtime = camera.CameraRuntime(spec, self.log)
-                    runtime.onvif_port = 8100 + index
-                    runtime.rtsp_port = 8600 + index
+                    runtime.onvif_port = platform_compat.port_base("onvif", 8100) + index
+                    runtime.rtsp_port = platform_compat.port_base("rtsp", 8600) + index
                     runtime.cdp_port = 9300 + index
                     self.runtimes[spec["id"]] = runtime
                     runtime.start(self.discovery, ip, owns, iface)
@@ -580,6 +673,9 @@ class Controller:
                 self.config["open_at_login"] = new
             self.save()
         if login_changed:
+            if platform_compat.linux_runtime():
+                self.log("Open at login does not apply here; Docker restarts the container (restart: unless-stopped).")
+                return
             app_core.set_login_item(self.config["open_at_login"], self.log)
 
     def save_unifi(self, body):
@@ -709,6 +805,8 @@ class Controller:
 
     def start_update_download(self):
         """Start (or report) the background download + SHA-256 verification into ~/Downloads."""
+        if platform_compat.linux_runtime():
+            raise RuntimeError(DOCKER_UPDATE_MESSAGE)
         with self.update_state_lock:
             current = dict(self.update_download)
             result = dict(self.update_result) if self.update_result else None
@@ -777,6 +875,8 @@ class Controller:
     def open_update(self, body):
         """Open the verified .dmg (only the exact file we downloaded into ~/Downloads) or the release page."""
         body = body or {}
+        if platform_compat.linux_runtime():
+            raise RuntimeError(DOCKER_UPDATE_MESSAGE)
         target = str(body.get("target") or "dmg")
         if target == "release_page":
             with self.update_state_lock:
@@ -1002,6 +1102,12 @@ class Handler(BaseHTTPRequestHandler):
     httpd = None
     port = 0
     timeout = REQUEST_TIMEOUT
+    remote = False          # Docker only: LAN clients allowed (still token / password protected)
+    password = ""           # Docker only: optional HTTP Basic password (B2O_UI_PASSWORD)
+    username = "admin"
+    allowed_hosts = ()      # Docker only: extra host names from B2O_UI_ALLOWED_HOSTS ("*" = any)
+    _failures = {}
+    _failures_lock = threading.Lock()
 
     def log_message(self, fmt, *args):  # keep stdout clean for the handshake
         return
@@ -1009,7 +1115,51 @@ class Handler(BaseHTTPRequestHandler):
     # ---- helpers ----
     def _authorized(self, query):
         supplied = self.headers.get("X-Auth-Token") or (query.get("token") or [""])[0]
-        return bool(supplied) and hmac.compare_digest(supplied.encode(), self.token.encode())
+        if bool(supplied) and bool(self.token) and hmac.compare_digest(supplied.encode(), self.token.encode()):
+            return True
+        return self._basic_ok()
+
+    def _basic_ok(self):
+        """Docker only: HTTP Basic with B2O_UI_PASSWORD. Never used on macOS / Windows."""
+        if not (self.remote and self.password):
+            return False
+        header = self.headers.get("Authorization") or ""
+        if not header[:6].lower() == "basic ":
+            return False
+        try:
+            user, _, typed = base64.b64decode(header[6:].strip(), validate=True).decode("utf-8").partition(":")
+        except (ValueError, UnicodeDecodeError):
+            return False
+        user_ok = hmac.compare_digest(user.encode(), self.username.encode())
+        pass_ok = hmac.compare_digest(typed.encode(), self.password.encode())
+        return user_ok and pass_ok
+
+    def _client(self):
+        return (self.client_address or ("?",))[0]
+
+    def _throttled(self):
+        if not self.remote:
+            return False
+        now = time.monotonic()
+        with self._failures_lock:
+            recent = [t for t in self._failures.get(self._client(), []) if now - t < AUTH_FAIL_WINDOW]
+            self._failures[self._client()] = recent
+            return len(recent) >= AUTH_FAIL_LIMIT
+
+    def _note_failure(self):
+        if not self.remote:
+            return
+        with self._failures_lock:
+            if len(self._failures) > 4096:
+                self._failures.clear()
+            self._failures.setdefault(self._client(), []).append(time.monotonic())
+
+    def _deny(self):
+        """401 for a missing / wrong token (and, in Docker, count it towards the per-address throttle)."""
+        self._note_failure()
+        extra = {"WWW-Authenticate": 'Basic realm="Browser2ONVIF", charset="UTF-8"'} if (self.remote and self.password) else None
+        body = json.dumps({"error": "Missing or wrong token."}).encode()
+        return self._send(401, body, extra=extra)
 
     def _send(self, status, body=b"", content_type="application/json", extra=None):
         self.send_response(status)
@@ -1051,6 +1201,8 @@ class Handler(BaseHTTPRequestHandler):
     def _host_ok(self):
         """DNS-rebinding defence: only our own loopback name:port is a valid Host."""
         host = (self.headers.get("Host") or "").strip().lower()
+        if self.remote:
+            return lan_host_ok(host, self.allowed_hosts)
         allowed = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"} if self.port else None
         if allowed is None:  # not started through main() (unit tests): accept loopback hosts on any port
             return bool(re.fullmatch(r"(127\.0\.0\.1|localhost):[0-9]{1,5}", host))
@@ -1065,6 +1217,8 @@ class Handler(BaseHTTPRequestHandler):
         if origin is None:
             return True
         host = (self.headers.get("Host") or "").strip().lower()
+        if self.remote:   # Docker behind an HTTPS reverse proxy keeps the Host header
+            return origin.strip().lower() in (f"http://{host}", f"https://{host}")
         return origin.strip().lower() == f"http://{host}"
 
     def _guard(self):
@@ -1083,10 +1237,24 @@ class Handler(BaseHTTPRequestHandler):
             return None
         parsed = urlparse(self.path)
         path, query = parsed.path, parse_qs(parsed.query)
+        if path in ("/api/health", "/health"):   # Docker HEALTHCHECK: no token, nothing private
+            return self._json(200, {"status": "ok", "version": updater.get_current_version(),
+                                    "closed": bool(self.controller and self.controller.closed)})
+        if self._throttled():
+            return self._error(429, "Too many failed sign-in attempts. Wait a few minutes and try again.")
         if not path.startswith("/api/"):
+            if self.remote and self.password and not self._authorized(query):
+                return self._deny()
             return self._static(path)
+        if path == "/api/session":   # Docker only: a signed-in (Basic) browser gets the API token once
+            if not self.remote:
+                return self._error(404, "Not found.")
+            if not self._authorized(query):
+                self._note_failure()
+                return self._error(401, "Missing or wrong token.")
+            return self._json(200, {"token": self.token})
         if not self._authorized(query):
-            return self._error(401, "Missing or wrong token.")
+            return self._deny()
         ctl = self.controller
         if path == "/api/state":
             return self._json(200, ctl.state(include_logs=True))
@@ -1171,8 +1339,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._guard():
             return None
         parsed = urlparse(self.path)
+        if self._throttled():
+            return self._error(429, "Too many failed sign-in attempts. Wait a few minutes and try again.")
         if not self._authorized(parse_qs(parsed.query)):
-            return self._error(401, "Missing or wrong token.")
+            return self._deny()
         try:
             body = self._body()
             return handler(parsed.path, body)
@@ -1269,6 +1439,32 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(404, "Not found.")
 
 
+def lan_host_ok(host, allowed_hosts=()):
+    """Docker Host check: IP literals, localhost, single-label and local-suffix names (any port), plus names in
+    B2O_UI_ALLOWED_HOSTS. A public DNS name, which is what a DNS-rebinding attack needs, is refused unless listed."""
+    if not host or len(host) > 255 or any(ch.isspace() for ch in host):
+        return False
+    if host.startswith("["):
+        name, _, rest = host[1:].partition("]")
+        if rest and not re.fullmatch(r":[0-9]{1,5}", rest):
+            return False
+    else:
+        name, _, port = host.rpartition(":") if host.count(":") == 1 else (host, "", "")
+        if port and not port.isdigit():
+            return False
+    name = name.rstrip(".")
+    if "*" in allowed_hosts or name in allowed_hosts:
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,62})(\.[a-z0-9]([a-z0-9-]{0,62}))*", name):
+        return False
+    return name == "localhost" or "." not in name or name.endswith(LOCAL_SUFFIXES)
+
+
 def _shutdown(controller, httpd):
     try:
         controller.close()
@@ -1319,16 +1515,32 @@ def _watch_parent(controller, httpd, parent_pid, interval=2.0):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Browser2ONVIF web UI server")
     parser.add_argument("--browser", action="store_true", help="open the UI in the default browser")
-    parser.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: ephemeral)")
+    parser.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: ephemeral; 8090 headless)")
+    parser.add_argument("--headless", action="store_true",
+                        help="Docker / headless Linux: run in the foreground with no window and no handshake line")
     parser.add_argument("--no-autostart", action="store_true", help="ignore start_on_open for this run")
     parser.add_argument("--exit-with-parent", action="store_true",
                         help="shut down (and clean up) if the launching process dies; used by the macOS app")
     args = parser.parse_args(argv)
     os.umask(0o077)  # everything we create (config, logs, Chrome profiles) is private to this user
+    if args.headless and platform_compat.is_linux():
+        platform_compat.HEADLESS = True
+    headless = platform_compat.linux_runtime()
+    remote = platform_compat.is_docker()
+    host, wanted_port = resolve_ui_bind(args.port)
+    Controller.echo_stdout = headless
 
     controller = Controller()
-    token = secrets.token_urlsafe(32)
-    httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    if remote:
+        token, token_source = load_ui_token()
+        Handler.password = _env_secret("B2O_UI_PASSWORD")
+        Handler.username = (os.environ.get("B2O_UI_USERNAME") or "admin").strip() or "admin"
+        Handler.allowed_hosts = tuple(name.strip().lower().rstrip(".") for name in
+                                      (os.environ.get("B2O_UI_ALLOWED_HOSTS") or "").split(",") if name.strip())
+    else:
+        token, token_source = secrets.token_urlsafe(32), ""
+    Handler.remote = remote
+    httpd = ThreadingHTTPServer((host, wanted_port), Handler)
     httpd.daemon_threads = True
     Handler.controller = controller
     Handler.token = token
@@ -1340,11 +1552,17 @@ def main(argv=None):
         _watch_parent(controller, httpd, os.getppid())
 
     atexit.register(controller.close)
-    print(json.dumps({"port": port, "token": token}), flush=True)
+    if not headless:
+        print(json.dumps({"port": port, "token": token}), flush=True)   # handshake for the macOS / Windows shell
 
     pump_stop = threading.Event()
     threading.Thread(target=controller.state_pump, args=(pump_stop,), name="state-pump", daemon=True).start()
-    controller.log(f"Browser2ONVIF UI ready on 127.0.0.1:{port}.")
+    controller.log(f"Browser2ONVIF UI ready on {host}:{port}.")
+    if remote:   # the token itself is never printed or logged
+        where = "from B2O_UI_TOKEN" if token_source == "B2O_UI_TOKEN" else f"saved in {token_source}"
+        controller.log(f"Docker mode: open http://<docker-host-ip>:{port}/?token=<token> (token {where}"
+                       f"{'; or sign in with B2O_UI_USERNAME / B2O_UI_PASSWORD' if Handler.password else ''}).")
+        controller.log("Docker mode captures webpages only (headless Chromium). " + platform_compat.DOCKER_IP_HINT)
     # Daily update check: a background thread that starts a few seconds after launch and never blocks startup.
     threading.Thread(target=controller.update_loop, args=(pump_stop,), name="update-check", daemon=True).start()
     expiry_message = controller.expiry_block()

@@ -10,6 +10,7 @@ from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 import onvif_credentials
+import platform_compat
 
 
 WIDTH = 1280
@@ -80,7 +81,7 @@ class OnvifServer:
         self.thread = None
 
     def start(self):
-        server = ThreadingHTTPServer((self.camera.advertised_ip or "0.0.0.0", self.camera.onvif_port), Handler)
+        server = ThreadingHTTPServer((platform_compat.server_bind_ip(self.camera.advertised_ip), self.camera.onvif_port), Handler)
         server.camera = self.camera
         server.log = self.log
         self.httpd = server

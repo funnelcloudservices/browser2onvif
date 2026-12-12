@@ -9,6 +9,7 @@ import base64
 import functools
 import os
 import platform
+import shutil
 import signal
 import struct
 import sys
@@ -108,6 +109,8 @@ def screencap_path():
 
 def screencap_supported():
     """(ok, reason). ScreenCaptureKit needs macOS 12.3+; a test override skips the OS check."""
+    if platform_compat.linux_runtime():
+        return False, DOCKER_SCREEN_MESSAGE
     if os.environ.get("BROWSER2ONVIF_SCREENCAP"):
         return True, ""
     if platform_compat.is_windows():
@@ -123,6 +126,10 @@ def screencap_supported():
     if tuple(parts) < (12, 3):
         return False, HELPER_EXIT[5] + "."
     return True, ""
+
+
+DOCKER_SCREEN_MESSAGE = ("Docker and headless Linux capture webpages only. App Window and Display cameras need the "
+                         "macOS or Windows app.")
 
 
 def screencap_command(helper, spec, fps):
@@ -158,6 +165,11 @@ def ffmpeg_path():
     if platform_compat.is_windows():
         import platform_win
         return platform_win.ffmpeg_path(here)
+    if platform_compat.linux_runtime():   # Docker / headless Linux: the distribution ffmpeg
+        for candidate in (override, "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", shutil.which("ffmpeg")):
+            if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
     support = os.path.expanduser("~/Library/Application Support/Browser2ONVIF/ffmpeg")
     candidates = [
         override,
@@ -213,11 +225,85 @@ def pick_encoder(binary):
     if platform_compat.is_windows():   # NVENC -> QuickSync -> AMF -> libx264, each probed once
         import platform_win
         return platform_win.pick_encoder(binary, available, forced)
+    if platform_compat.linux_runtime():   # VA-API -> NVENC -> libx264 / libopenh264, each probed once
+        return linux_pick_encoder(binary, available, forced)
     if forced in SOFTWARE_ENCODERS + ("h264_videotoolbox",) and forced in available:
         return forced
     if "h264_videotoolbox" in available and not _HW_ENCODER_BROKEN.is_set() and sys.platform == "darwin":
         return "h264_videotoolbox"
     return software_encoder(available)
+
+
+# ---------------------------------------------------------------- Linux / Docker hardware encoders
+LINUX_HW_ENCODERS = ("h264_vaapi", "h264_nvenc")
+_LINUX_HW_BROKEN = set()
+
+
+def vaapi_device():
+    return (os.environ.get("B2O_VAAPI_DEVICE") or "").strip() or "/dev/dri/renderD128"
+
+
+def linux_hw_present(encoder):
+    """Is the GPU device for this encoder visible inside the container? (cheap check before probing)"""
+    if encoder == "h264_vaapi":
+        device = vaapi_device()
+        return os.path.exists(device) and os.access(device, os.R_OK | os.W_OK)
+    if encoder == "h264_nvenc":
+        return os.path.exists("/dev/nvidiactl") or os.path.exists("/proc/driver/nvidia/version")
+    return False
+
+
+def linux_probe_command(binary, encoder):
+    """A half-second synthetic encode that only succeeds when the GPU encoder really works."""
+    command = [binary, "-hide_banner", "-loglevel", "error"]
+    if encoder == "h264_vaapi":
+        command += ["-vaapi_device", vaapi_device()]
+    command += ["-f", "lavfi", "-i", "color=c=black:s=640x360:r=10", "-frames:v", "5"]
+    if encoder == "h264_vaapi":
+        command += ["-vf", "format=nv12,hwupload"]
+    else:
+        command += ["-pix_fmt", "yuv420p"]
+    return command + ["-c:v", encoder, "-f", "null", "-"]
+
+
+@functools.lru_cache(maxsize=8)
+def linux_probe_encoder(binary, encoder):
+    try:
+        result = subprocess.run(linux_probe_command(binary, encoder), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def linux_pick_encoder(binary, available, forced="", prober=None, present=None):
+    """h264_vaapi (Intel / AMD /dev/dri) -> h264_nvenc (NVIDIA) -> libx264 / libopenh264.
+
+    A GPU encoder is used only when ffmpeg lists it, its device is visible and a short test encode works, so a
+    container without a GPU falls back to software H.264 without ever failing a camera. B2O_HWACCEL=none skips
+    the GPU, BROWSER2ONVIF_ENCODER forces one encoder.
+    """
+    prober = prober or linux_probe_encoder
+    present = present or linux_hw_present
+    if forced and forced in available and forced in LINUX_HW_ENCODERS + SOFTWARE_ENCODERS:
+        return forced
+    if (os.environ.get("B2O_HWACCEL") or "").strip().lower() not in ("none", "off", "0", "false", "software"):
+        for encoder in LINUX_HW_ENCODERS:
+            if (encoder in available and encoder not in _LINUX_HW_BROKEN and present(encoder)
+                    and prober(binary, encoder)):
+                return encoder
+    return software_encoder(available)
+
+
+def linux_encoder_args(encoder, fps, bitrate="2500k"):
+    """Low-latency, B-frame-free H.264 for the Linux GPU encoders; SPS/PPS repeated on every keyframe."""
+    gop = str(fps)
+    repeat = ["-bsf:v", "dump_extra=freq=keyframe"]
+    if encoder == "h264_vaapi":
+        return ["-c:v", "h264_vaapi", "-profile:v", "constrained_baseline", "-bf", "0", "-g", gop,
+                "-b:v", bitrate, "-maxrate", bitrate] + repeat
+    import platform_win   # NVENC flags are identical on Windows and Linux
+    return platform_win.encoder_args("h264_nvenc", fps, bitrate)
 
 
 def jpeg_size(data):
@@ -254,10 +340,22 @@ def camera_mac(spec_id):
     return ":".join(f"{part:02X}" for part in octets)
 
 
+LINUX_CHROME_CANDIDATES = ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome",
+                           "/usr/bin/google-chrome-stable")
+
+
 def chrome_path():
     if platform_compat.is_windows():   # Chrome, Edge or Chromium in Program Files / LOCALAPPDATA
         import platform_win
         return platform_win.chrome_path()
+    if platform_compat.linux_runtime():   # Docker / headless Linux: B2O_CHROME_PATH, then the usual packages
+        override = (os.environ.get("B2O_CHROME_PATH") or "").strip()
+        names = [override, *LINUX_CHROME_CANDIDATES,
+                 *(shutil.which(name) for name in ("chromium", "chromium-browser", "google-chrome"))]
+        for candidate in names:
+            if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
     candidates = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -266,6 +364,22 @@ def chrome_path():
         if os.path.isfile(candidate):
             return candidate
     return None
+
+
+def chrome_forced_headless():
+    """Docker and headless Linux have no screen, so every webpage camera renders headless there."""
+    return platform_compat.linux_runtime()
+
+
+def chrome_platform_args():
+    """Extra Chromium switches for the Linux runtime. In Docker, Chromium's own sandbox cannot start without extra
+    kernel privileges, so the container itself (non-root user, no capabilities) is the sandbox; /dev/shm is small."""
+    args = []
+    if platform_compat.is_docker():
+        args += ["--no-sandbox", "--disable-dev-shm-usage"]
+    if platform_compat.linux_runtime():
+        args += ["--disable-background-networking", "--mute-audio"]
+    return args
 
 
 class CameraRuntime:
@@ -350,7 +464,8 @@ class CameraRuntime:
                 browser = chrome_path()
                 if not browser:
                     raise RuntimeError("Google Chrome or Microsoft Edge is not installed." if platform_compat.is_windows()
-                                       else "Google Chrome is not installed.")
+                                       else ("Chromium is not installed (set B2O_CHROME_PATH)." if platform_compat.linux_runtime()
+                                             else "Google Chrome is not installed."))
             else:
                 supported, reason = screencap_supported()
                 if not supported:
@@ -657,6 +772,9 @@ class CameraRuntime:
                 import platform_win
                 platform_win.mark_encoder_broken(self.encoder)
                 self.log(f"{self.name}: {self.encoder} did not start; trying the next encoder.")
+            if self.encoder in LINUX_HW_ENCODERS and platform_compat.linux_runtime() and self.h264_bytes == 0:
+                _LINUX_HW_BROKEN.add(self.encoder)
+                self.log(f"{self.name}: {self.encoder} did not start; switching to software H.264.")
             if self.encoder == "h264_videotoolbox" and self.h264_bytes == 0:
                 _HW_ENCODER_BROKEN.set()
                 self.log(f"{self.name}: the hardware video encoder did not start; switching to software H.264.")
@@ -676,8 +794,10 @@ class CameraRuntime:
     def _start_ffmpeg(self, binary):
         self.encoder = pick_encoder(binary)
         self.h264_bytes = 0
+        linux_hw = platform_compat.linux_runtime() and self.encoder in LINUX_HW_ENCODERS
         command = [
             binary,
+            *(["-vaapi_device", vaapi_device()] if linux_hw and self.encoder == "h264_vaapi" else []),
             "-hide_banner",
             "-nostats",
             "-loglevel",
@@ -694,15 +814,19 @@ class CameraRuntime:
             "pipe:0",
             "-an",
         ]
+        filters = []
         if self._needs_scale:
-            command += [
-                "-vf",
-                (
-                    f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
-                    f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black"
-                ),
-            ]
-        if self.encoder == "h264_videotoolbox":
+            filters.append(
+                f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
+                f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black"
+            )
+        if linux_hw and self.encoder == "h264_vaapi":
+            filters.append("format=nv12,hwupload")
+        if filters:
+            command += ["-vf", ",".join(filters)]
+        if linux_hw:
+            command += linux_encoder_args(self.encoder, self.fps)
+        elif self.encoder == "h264_videotoolbox":
             command += [
                 "-c:v",
                 "h264_videotoolbox",
@@ -793,7 +917,8 @@ class CameraRuntime:
             f"--window-position={60 + slot * 36},{60 + slot * 36}",
             "--new-window",
         ]
-        if self.spec.get("headless"):
+        command += chrome_platform_args()
+        if self.spec.get("headless") or chrome_forced_headless():
             command += ["--headless=new", "--enable-webgl", "--ignore-gpu-blocklist", "--", self.url]
         else:
             command.append(f"--app={self.url}")

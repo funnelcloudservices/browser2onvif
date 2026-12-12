@@ -32,6 +32,17 @@ which stay under their own licenses. Nothing in the Browser2ONVIF license limits
 | [pywebview](https://pywebview.flowrl.com) | BSD-3-Clause | Native Windows window (Edge WebView2); otherwise Edge / Chrome `--app` mode is used |
 | [pystray](https://github.com/moses-palmer/pystray) | **LGPL-3.0** | Windows tray icon; if you add it to a build you must keep it replaceable (PyInstaller one-folder builds do) and ship its license |
 
+## Docker image (linux/amd64, linux/arm64)
+
+| Component | License | Notes |
+|---|---|---|
+| Debian `python:3.12-slim-trixie` base, Python 3.12 | PSF License and the Debian package licenses (`/usr/share/doc/*/copyright` inside the image) | |
+| Chromium (Debian package) | BSD-3-Clause plus its bundled third-party licenses | Renders webpage cameras, headless |
+| FFmpeg (Debian package) | **GPL v2+** (Debian builds it with `--enable-gpl` and libx264) | Runs as a separate program (JPEG in, H.264 out), not linked into Browser2ONVIF. Corresponding source: `apt-get source ffmpeg` or https://sources.debian.org/src/ffmpeg/. You may replace it (mount your own build or set `BROWSER2ONVIF_FFMPEG`). |
+| x264, OpenH264, Mesa VA-API drivers, Intel media driver (amd64), tini, procps, fonts | GPL-2.0+ / BSD-2-Clause / MIT / BSD / GPL-2.0 / OFL and similar | Debian packages; full texts in `/usr/share/doc` |
+
+Only the Docker image contains GPL ffmpeg; the macOS and Windows apps ship the LGPL builds described above.
+
 ## macOS
 
 The macOS app uses only Apple system frameworks (Cocoa, WebKit, ScreenCaptureKit, VideoToolbox, Security) and the

@@ -1,0 +1,88 @@
+# Browser2ONVIF (Alpha) - Docker Compose
+# Full guide: docs/DOCKER.md. Pick ONE service (the others sit behind Compose profiles):
+#
+#   docker compose up -d                       # "browser2onvif": bridge + published ports (Frigate, Blue Iris, HA, NVRs)
+#   docker compose --profile host up -d        # "browser2onvif-host": host network (ONVIF discovery works)
+#   docker compose --profile macvlan up -d     # "browser2onvif-macvlan": own LAN IP (UniFi Protect, one IP per camera)
+#
+# Web UI: http://<docker-host-ip>:8090/?token=<token>. The token is B2O_UI_TOKEN, or the file ui-token in /data
+# (docker compose exec browser2onvif cat /data/ui-token). Set B2O_UI_PASSWORD to sign in with a password instead.
+
+x-browser2onvif: &b2o
+  image: ghcr.io/funnelcloudservices/browser2onvif:alpha   # Alpha image; switch to :latest once a release is out
+  # build: .                                   # or build the image from this folder
+  restart: unless-stopped
+  shm_size: "512m"                             # Chromium renders faster with a bigger /dev/shm
+  stop_grace_period: 30s                       # time to stop Chromium / ffmpeg cleanly on docker stop
+  security_opt:
+    - no-new-privileges:true
+  # --- Optional GPU encoding. Intel QuickSync / AMD (VA-API): uncomment both lines.
+  # devices:
+  #   - /dev/dri:/dev/dri
+  # group_add: ["video"]                       # plus the host's render group id if /dev/dri/renderD128 needs it
+  # --- NVIDIA (needs the NVIDIA Container Toolkit; on Unraid the "Nvidia Driver" plugin), then also set
+  #     NVIDIA_VISIBLE_DEVICES=all and NVIDIA_DRIVER_CAPABILITIES=compute,video,utility in environment:
+  # runtime: nvidia
+
+x-browser2onvif-env: &b2o-env
+  TZ: "America/New_York"
+  # B2O_UI_TOKEN: "change-me-to-a-long-random-string"   # at least 16 characters; default: generated in /data
+  # B2O_UI_PASSWORD: "change-me"                        # optional HTTP Basic sign-in (user: admin)
+  # B2O_UI_ALLOWED_HOSTS: "nvr.example.com"            # extra host names for the UI (IPs and .local always work)
+  # B2O_HWACCEL: "none"                                 # force software H.264
+
+services:
+  # 1) Bridge + published ports: Frigate, Blue Iris, Home Assistant, generic ONVIF / RTSP NVRs.
+  #    Add cameras in the NVR by address: rtsp://<docker-host-ip>:8600/live (camera 1), 8601 (camera 2), ...
+  #    ONVIF: http://<docker-host-ip>:8100/onvif/device_service. Discovery (multicast) does not cross the bridge.
+  browser2onvif:
+    <<: *b2o
+    container_name: browser2onvif
+    environment:
+      <<: *b2o-env
+      B2O_ADVERTISE_IP: "192.168.1.50"         # <- your Docker host's LAN IP (put in the ONVIF / RTSP URLs)
+    ports:
+      - "8090:8090"                            # web UI
+      - "8100-8107:8100-8107"                  # ONVIF, one port per camera
+      - "8600-8607:8600-8607"                  # RTSP, one port per camera (use RTSP over TCP)
+    volumes:
+      - b2o-data:/data                         # or a host folder: ./data:/data (chown 1000:1000 ./data)
+
+  # 2) Host network: the container shares the host's address, WS-Discovery works, no port list to keep.
+  #    Two of these on one host need different B2O_UI_PORT / B2O_ONVIF_PORT_BASE / B2O_RTSP_PORT_BASE.
+  browser2onvif-host:
+    <<: *b2o
+    profiles: ["host"]
+    container_name: browser2onvif-host
+    network_mode: host
+    environment:
+      <<: *b2o-env
+    volumes:
+      - b2o-data-host:/data
+
+  # 3) Macvlan / Unraid br0: the container gets its own LAN IP, exactly like a real camera.
+  #    UniFi Protect wants one IP per camera, so run one service like this per Protect camera,
+  #    each with its own ipv4_address and its own data volume. Create the network once (or use Unraid's br0):
+  #      docker network create -d macvlan --subnet=192.168.1.0/24 --gateway=192.168.1.1 -o parent=eth0 b2o-lan
+  browser2onvif-macvlan:
+    <<: *b2o
+    profiles: ["macvlan"]
+    container_name: browser2onvif-cam1
+    hostname: browser2onvif-cam1
+    environment:
+      <<: *b2o-env
+    networks:
+      lan:
+        ipv4_address: 192.168.1.210            # <- a free address outside your DHCP range
+    volumes:
+      - b2o-data-cam1:/data
+
+networks:
+  lan:
+    external: true
+    name: ${B2O_MACVLAN_NETWORK:-b2o-lan}      # Unraid: B2O_MACVLAN_NETWORK=br0
+
+volumes:
+  b2o-data:
+  b2o-data-host:
+  b2o-data-cam1:

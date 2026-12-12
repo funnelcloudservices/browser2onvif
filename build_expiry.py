@@ -87,6 +87,8 @@ def read_build_info(info_plist=None, build_info_json=None):
     # macOS reads the Info.plist of the app; Windows reads build_info.json next to Browser2ONVIF.exe.
     """-> {'channel', 'build_date', 'expires_at'} as raw strings (None when absent). Never raises."""
     info = {}
+    if not info_plist and not build_info_json and platform_compat.linux_runtime():
+        build_info_json = platform_compat.build_info_path()   # Docker: /app/build_info.json stamped at image build
     path = info_plist or _bundle_info_plist()
     if build_info_json or (not info_plist and platform_compat.is_windows()):
         info = _windows_build_info(build_info_json)

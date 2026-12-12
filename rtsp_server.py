@@ -8,6 +8,8 @@ import struct
 import threading
 import time
 
+import platform_compat
+
 
 MAX_NAL = 1200
 MAX_REQUEST = 64 * 1024        # largest RTSP request (head + body) we buffer per client
@@ -176,7 +178,7 @@ class RtspServer:
     def start(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self.advertised_ip or "0.0.0.0", self.port))
+        sock.bind((platform_compat.server_bind_ip(self.advertised_ip), self.port))
         sock.listen(16)
         sock.settimeout(0.5)
         self.sock = sock
@@ -355,7 +357,7 @@ class RtspServer:
                 udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
                     if self.advertised_ip:
-                        udp.bind((self.advertised_ip, 0))
+                        udp.bind((platform_compat.server_bind_ip(self.advertised_ip), 0))
                 except OSError:
                     udp.close()
                     self._reply(client, cseq, code=500, reason="Internal Server Error")

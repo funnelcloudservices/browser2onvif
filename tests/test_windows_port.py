@@ -640,7 +640,7 @@ wf_text = read(".github/workflows/build-release.yml")
 if yaml:
     wf = yaml.safe_load(wf_text)
     on = wf.get(True) or wf.get("on")
-    ok(isinstance(wf, dict) and set(wf["jobs"]) == {"test", "build-macos", "build-windows", "release"}, "workflow YAML valid with 4 jobs")
+    ok(isinstance(wf, dict) and set(wf["jobs"]) == {"test", "build-macos", "build-windows", "build-docker", "publish-docker", "release"}, "workflow YAML valid with 6 jobs (incl. Docker)")
     ok(on["workflow_dispatch"]["inputs"]["channel"]["options"] == ["release", "beta", "alpha"], "workflow_dispatch channel input")
     ok("expires_days" in on["workflow_dispatch"]["inputs"], "workflow_dispatch expires_days input")
     ok(on["push"]["tags"] == ["v*"], "v* tags trigger")

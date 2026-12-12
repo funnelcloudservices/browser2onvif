@@ -57,6 +57,25 @@
     return data;
   }
 
+  // Docker: a browser signed in with B2O_UI_PASSWORD (HTTP Basic) gets the token from /api/session; otherwise ask
+  // for the access token once (it lives in /data/ui-token). The desktop apps always pass ?token= and skip this.
+  async function ensureToken() {
+    if (token) return true;
+    try {
+      const res = await fetch('/api/session', { credentials: 'same-origin' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.token) { token = data.token; sessionStorage.setItem('b2o-token', token); return true; }
+      }
+      if (res.status !== 401) return false;
+    } catch (_) { return false; }
+    const typed = (window.prompt('Enter the Browser2ONVIF access token (docker exec browser2onvif cat /data/ui-token):') || '').trim();
+    if (!typed) return false;
+    token = typed;
+    sessionStorage.setItem('b2o-token', token);
+    return true;
+  }
+
   const snapshotUrl = (id) => '/api/cameras/' + encodeURIComponent(id) + '/snapshot?token=' +
     encodeURIComponent(token) + '&t=' + Date.now();
 
@@ -1345,12 +1364,7 @@
 
   // ---------- platform wording (Windows build) ----------
   let platformApplied = false;
-  function applyPlatform(info) {
-    if (!info || info.os !== 'windows' || platformApplied) return;
-    platformApplied = true;
-    document.documentElement.dataset.platform = 'windows';
-    const swaps = [[/macOS Keychain/g, 'Windows Credential Manager'], [/Mac app window/g, 'app window'],
-                   [/this Mac/g, 'this PC'], [/Follow macOS/g, 'Follow Windows'], [/your Mac password/g, 'administrator rights']];
+  function swapText(swaps) {
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     let node;
     while ((node = walker.nextNode())) {
@@ -1358,6 +1372,41 @@
       for (const [re, to] of swaps) text = text.replace(re, to);
       if (text !== node.nodeValue) node.nodeValue = text;
     }
+  }
+
+  // Docker / headless Linux: webpage cameras only, no login item, no installer downloads.
+  function applyHeadless(info) {
+    platformApplied = true;
+    document.documentElement.dataset.platform = info.docker ? 'docker' : 'linux';
+    $$('[data-source="window"], [data-source="display"]').forEach((b) => { b.hidden = true; b.disabled = true; });
+    const sw = $('#sourceSwitch');
+    if (sw && !$('#dockerSourceNote')) {
+      const note = document.createElement('p');
+      note.id = 'dockerSourceNote';
+      note.className = 'hint';
+      note.textContent = (info.docker ? 'Docker mode' : 'Headless Linux') + ' captures webpages with headless Chromium. ' +
+        'App Window and Display cameras need the macOS or Windows app.';
+      sw.insertAdjacentElement('afterend', note);
+    }
+    const login = $('#openAtLogin');
+    if (login) { const row = login.closest('.setting'); if (row) row.hidden = true; }
+    const dl = $('#updateDownload');
+    if (dl) dl.hidden = true;
+    swapText([[/macOS Keychain/g, 'the 0600 secrets file in the data folder'], [/, Mac app window, or a whole display/g, ''],
+              [/, a Mac app window, or a whole display/g, ''], [/Mac app window/g, 'app window'],
+              [/this Mac/g, info.docker ? 'this container' : 'this host'], [/Follow macOS/g, 'Follow system']]);
+    const foot = document.getElementById('settingsFootnote');
+    if (foot) foot.textContent = (info.dedicated_ip_hint || '') + ' Update by pulling the newest image.';
+  }
+
+  function applyPlatform(info) {
+    if (!info || platformApplied) return;
+    if (info.headless) { applyHeadless(info); return; }
+    if (info.os !== 'windows') return;
+    platformApplied = true;
+    document.documentElement.dataset.platform = 'windows';
+    swapText([[/macOS Keychain/g, 'Windows Credential Manager'], [/Mac app window/g, 'app window'],
+              [/this Mac/g, 'this PC'], [/Follow macOS/g, 'Follow Windows'], [/your Mac password/g, 'administrator rights']]);
     const foot = document.getElementById('settingsFootnote');
     if (foot) {
       foot.textContent = info.dedicated_ip_hint ||
@@ -1490,7 +1539,7 @@
   }
 
   document.addEventListener('DOMContentLoaded', async () => {
-    if (!token) { setConnection(false, 'no access token; reopen from the app'); return; }
+    if (!(await ensureToken())) { setConnection(false, 'no access token; reopen from the app'); return; }
     wire();
     applyTheme(readTheme(), false);
     showView('cameras');

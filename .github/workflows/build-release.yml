@@ -1,14 +1,16 @@
-name: Build & Release (macOS + Windows)
+name: Build & Release (macOS + Windows + Docker) - Alpha
 
-# One commit -> macOS .dmg and Windows Setup.exe (each with a .sha256), built from the same SHA.
+# ALPHA BUILDS: early and lightly tested (especially Windows and Docker). Expect rough edges and report bugs at
+# https://github.com/funnelcloudservices/browser2onvif/issues
+# One commit -> macOS .dmg, Windows Setup.exe (each with a .sha256) and the Docker image, built from the same SHA.
 on:
   workflow_dispatch:
     inputs:
       channel:
-        description: "Build channel (beta expires after 60 days, alpha after 30, release never)"
+        description: "Build channel (alpha expires after 30 days, beta after 60, release never). Default: alpha"
         type: choice
         options: [release, beta, alpha]
-        default: beta
+        default: alpha
       expires_days:
         description: "Optional lifetime override in days (0 = never expires; empty = channel default)"
         type: string
@@ -17,7 +19,7 @@ on:
   push:
     tags: ["v*"]
 
-# Default to read-only; only the release job below is granted contents: write.
+# Default to read-only; only the release job gets contents: write and only publish-docker gets packages: write.
 permissions:
   contents: read
 
@@ -32,7 +34,7 @@ env:
 
 jobs:
   test:
-    name: Tests (all 10 suites)
+    name: Tests (all 11 suites)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +51,8 @@ jobs:
           set -e
           for t in tests/test_build_expiry.py tests/test_nvr_integrations.py tests/test_onvif_credentials.py \
                    tests/test_screen_capture.py tests/test_security_hardening.py tests/test_updater.py \
-                   tests/smoke_test_ui.py tests/test_windows_port.py tests/test_lgpl_ffmpeg.py; do
+                   tests/smoke_test_ui.py tests/test_windows_port.py tests/test_lgpl_ffmpeg.py \
+                   tests/test_docker_support.py; do
             echo "::group::$t"; python "$t"; echo "::endgroup::"
           done
           python -m unittest -v tests/test_dmg_packaging.py
@@ -150,6 +153,104 @@ jobs:
             dist/*-Windows-Setup.exe
             dist/*-Windows-Setup.exe.sha256
           if-no-files-found: error
+
+  build-docker:
+    name: Docker image (build + container smoke test)
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then v="$GITHUB_REF_NAME"; v="${v#v}"; else v="$(sed -n 's/^APP_VERSION = "\(.*\)"/\1/p' updater.py)"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Validate docker-compose.yml
+        run: docker compose -f docker-compose.yml config -q && docker compose -f docker-compose.yml --profile host --profile macvlan config -q
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - name: Build linux/amd64 image (loaded for the smoke test)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: browser2onvif:ci
+          build-args: |
+            B2O_CHANNEL=${{ env.CHANNEL }}
+            B2O_VERSION=${{ steps.ver.outputs.version }}
+            B2O_EXPIRES_DAYS=${{ env.EXPIRES_DAYS }}
+          cache-from: type=gha,scope=b2o-amd64
+          cache-to: type=gha,mode=max,scope=b2o-amd64
+      - name: Container smoke test (health, auth, non-root, chromium + ffmpeg, live camera -> RTSP, SIGTERM)
+        run: ./docker/smoke_test.sh browser2onvif:ci
+      - name: Build linux/arm64 image (QEMU) and check chromium + ffmpeg run there too
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: browser2onvif:ci-arm64
+          build-args: |
+            B2O_CHANNEL=${{ env.CHANNEL }}
+            B2O_VERSION=${{ steps.ver.outputs.version }}
+            B2O_EXPIRES_DAYS=${{ env.EXPIRES_DAYS }}
+          cache-from: type=gha,scope=b2o-arm64
+          cache-to: type=gha,mode=max,scope=b2o-arm64
+      - name: arm64 image runs (non-root, chromium, ffmpeg)
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/arm64 --entrypoint sh browser2onvif:ci-arm64 -c \
+            'test "$(id -u)" != 0 && uname -m && chromium --version && ffmpeg -hide_banner -version | head -n 1 && python3 -c "import ui_server, camera; print(\"python ok\")"'
+
+  publish-docker:
+    name: Publish multi-arch image to GHCR (tags only)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ env.CHANNEL == 'release' }}
+            type=raw,value=${{ env.CHANNEL }},enable=${{ env.CHANNEL != 'release' }}
+      - name: Build and push linux/amd64 + linux/arm64
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            B2O_CHANNEL=${{ env.CHANNEL }}
+            B2O_VERSION=${{ github.ref_name }}
+            B2O_EXPIRES_DAYS=${{ env.EXPIRES_DAYS }}
+          cache-from: |
+            type=gha,scope=b2o-amd64
+            type=gha,scope=b2o-arm64
 
   release:
     name: Draft GitHub Release

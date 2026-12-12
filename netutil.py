@@ -1,8 +1,10 @@
 """LAN address helpers for Browser2ONVIF."""
 
 import ipaddress
+import os
 import re
 import socket
+import struct
 import subprocess
 import threading
 
@@ -27,9 +29,79 @@ PING = "/sbin/ping"
 GREP = "/usr/bin/grep"
 
 
+# ---------------------------------------------------------------- Linux runtime (Docker / headless Linux)
+# No ifconfig / netsh / osascript here: the container never adds host IP aliases. Every camera shares the
+# container's (or host network's) address on its own ports; B2O_ADVERTISE_IP is the address NVRs are told to use.
+def _linux():
+    return platform_compat.linux_runtime()
+
+
+def linux_default_interface(route_file="/proc/net/route"):
+    try:
+        with open(route_file, encoding="ascii", errors="replace") as handle:
+            rows = handle.read().splitlines()[1:]
+    except OSError:
+        return "eth0"
+    for row in rows:
+        fields = row.split()
+        if len(fields) > 3 and fields[1] == "00000000":
+            try:
+                if int(fields[3], 16) & 0x2 and _is_iface(fields[0]):
+                    return fields[0]
+            except ValueError:
+                continue
+    return "eth0"
+
+
+def linux_local_ip():
+    """The address this container / host uses for its default route (no packet is sent)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 9))   # TEST-NET-1: only selects a route, nothing is transmitted
+        ip = sock.getsockname()[0]
+        return ip if _is_ipv4(ip) and not ip.startswith("127.") else None
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def advertise_ip():
+    """B2O_ADVERTISE_IP when it is a valid IPv4 address (Linux runtime only), else None."""
+    if not _linux():
+        return None
+    value = (os.environ.get("B2O_ADVERTISE_IP") or "").strip()
+    return value if _is_ipv4(value) and value != "0.0.0.0" else None
+
+
+def _linux_netmask(iface):
+    try:
+        import fcntl
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            packed = fcntl.ioctl(sock.fileno(), 0x891B, struct.pack("256s", iface.encode()[:15]))   # SIOCGIFNETMASK
+        finally:
+            sock.close()
+        mask = socket.inet_ntoa(packed[20:24])
+        return mask if _is_ipv4(mask) else "255.255.255.0"
+    except (OSError, ImportError, ValueError):
+        return "255.255.255.0"
+
+
+def _linux_mac(iface):
+    try:
+        with open(f"/sys/class/net/{iface}/address", encoding="ascii") as handle:
+            value = handle.read().strip()
+    except OSError:
+        return "00:00:00:00:00:00"
+    return value if re.fullmatch(r"[0-9a-fA-F:]{17}", value) else "00:00:00:00:00:00"
+
+
 def primary_interface():
     if _win():
         return _win().primary_interface()
+    if _linux():
+        return linux_default_interface(), linux_local_ip()
     try:
         out = subprocess.check_output([ROUTE, "-n", "get", "default"], text=True, stderr=subprocess.DEVNULL)
     except (subprocess.CalledProcessError, FileNotFoundError):
@@ -56,6 +128,8 @@ def _ip_of(iface):
 def subnet_mask(iface):
     if _win():
         return _win().subnet_mask(iface)
+    if _linux():
+        return _linux_netmask(iface) if _is_iface(iface or "") else "255.255.255.0"
     if not _is_iface(iface or ""):
         return "255.255.255.0"
     try:
@@ -69,6 +143,8 @@ def subnet_mask(iface):
 def mac_address(iface):
     if _win():
         return _win().mac_address(iface)
+    if _linux():
+        return _linux_mac(iface) if _is_iface(iface or "") else "00:00:00:00:00:00"
     if not _is_iface(iface or ""):
         return "00:00:00:00:00:00"
     try:
@@ -106,6 +182,8 @@ def prefix_length(mask):
 def ip_in_use(ip):
     if _win():
         return _win().ip_in_use(ip)
+    if _linux():
+        return True   # never probe for or claim LAN addresses from a container
     if not _is_ipv4(ip):
         return True  # never hand an unvalidated string to a command; treat as unusable
     result = subprocess.run(
@@ -117,6 +195,8 @@ def ip_in_use(ip):
 
 
 def candidate_addresses(primary_ip, count, start_host=200, end_host=230):
+    if _linux():
+        return []
     octets = primary_ip.split(".")
     if len(octets) != 4:
         return []
@@ -135,6 +215,8 @@ def address_is_local(ip):
     """True when this Mac owns the address on a /32 interface route."""
     if _win():
         return _win().address_is_local(ip)
+    if _linux():
+        return False
     if not _is_ipv4(ip):
         return False
     try:
@@ -152,6 +234,8 @@ def address_is_local(ip):
 def interface_addresses(iface):
     if _win():
         return _win().interface_addresses(iface)
+    if _linux():
+        return []
     if not _is_iface(iface):
         return []
     try:
@@ -169,6 +253,8 @@ def interface_addresses(iface):
 def _all_interfaces():
     if _win():
         return _win().all_interfaces()
+    if _linux():
+        return []
     try:
         out = subprocess.check_output([IFCONFIG, "-l"], text=True, stderr=subprocess.DEVNULL)
     except (subprocess.CalledProcessError, FileNotFoundError):
@@ -181,6 +267,8 @@ def reusable_addresses(iface, primary_ip, count, start_host=200, end_host=230):
 
     A camera address may live on its own interface, not on the main LAN port.
     """
+    if _linux():
+        return []
     if _win():
         snap = _win().network_snapshot()
         octets = (primary_ip or "").split(".")
@@ -222,6 +310,8 @@ def add_aliases(iface, addresses, netmask):
     """
     if _win():
         return _win().add_aliases(iface, addresses, netmask)
+    if _linux():
+        return False, "Docker / headless Linux never adds host IP aliases (use macvlan for one IP per camera)"
     if not addresses:
         return True, ""
     if not _is_iface(iface) or not _is_ipv4(netmask) or not all(_is_ipv4(ip) for ip in addresses):
@@ -255,6 +345,8 @@ def remove_aliases(iface, addresses):
     """Remove addresses with one administrator prompt. Returns (ok, message)."""
     if _win():
         return _win().remove_aliases(iface, addresses)
+    if _linux():
+        return True, ""
     # Leave an address that is not on this interface alone. Camera addresses
     # on their own interfaces should stay published when the window closes.
     present = set(interface_addresses(iface))

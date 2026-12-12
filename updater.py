@@ -70,6 +70,8 @@ def get_current_version(info_plist=None, build_info_json=None):
 
     Windows: the "version" key of build_info.json next to Browser2ONVIF.exe.
     """
+    if not info_plist and not build_info_json and platform_compat.linux_runtime():
+        build_info_json = platform_compat.build_info_path()   # Docker: /app/build_info.json stamped at image build
     if build_info_json or (not info_plist and platform_compat.is_windows()):
         import platform_win
         json_path = build_info_json or platform_win.find_build_info()
@@ -206,7 +208,9 @@ def _host_of(url):
 
 
 def user_agent():
-    return f"Browser2ONVIF/{get_current_version()} ({'Windows' if platform_compat.is_windows() else 'macOS'})"
+    label = "Windows" if platform_compat.is_windows() else ("Docker" if platform_compat.is_docker() else
+                                                          ("Linux" if platform_compat.linux_runtime() else "macOS"))
+    return f"Browser2ONVIF/{get_current_version()} ({label})"
 
 
 # ---------------------------------------------------------------- HTTPS plumbing
