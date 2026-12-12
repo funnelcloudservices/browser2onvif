@@ -9,7 +9,37 @@ PORT="${SMOKE_PORT:-18090}"
 TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 WRONG="wrong-$(date +%s%N)-token"
 URL="http://127.0.0.1:${PORT}"
-fail() { echo "SMOKE FAIL: $*" >&2; docker logs "$NAME" 2>&1 | tail -n 80 >&2 || true; exit 1; }
+diagnose() {
+  echo "== diagnostics: Chromium processes, Chromium log, live CDP probe" >&2
+  docker exec "$NAME" sh -c 'ps -eo pid,args | grep -E "[c]hromium.*remote-debugging-port" | cut -c1-300 | head -n 3' >&2 || true
+  docker exec "$NAME" sh -c 'for f in /data/profiles/*/chrome.log; do [ -f "$f" ] && { echo "--- $f"; grep -v -i dbus "$f" | tail -n 40; }; done' >&2 || true
+  docker exec -i "$NAME" python3 - >&2 <<'PY' || true
+import json, re, subprocess, sys, time, urllib.request
+sys.path.insert(0, "/app")
+import cdp
+args = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+ports = sorted(set(re.findall(r"--remote-debugging-port=(\d+)", args)))
+print("debug ports:", ports)
+for port in ports:
+    targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=3).read())
+    print("targets:", [(t.get("type"), t.get("url")) for t in targets])
+    sock = cdp.CdpSocket(cdp.page_websocket(int(port)))
+    ids = {sock.send("Runtime.evaluate", {"expression": "location.href + ' ' + document.readyState"}): "evaluate",
+           sock.send("Page.captureScreenshot", {"format": "jpeg", "quality": 60}): "screenshot"}
+    deadline = time.monotonic() + 10
+    while ids and time.monotonic() < deadline:
+        m = sock.recv_json()
+        if not m:
+            continue
+        if m.get("id") in ids:
+            name = ids.pop(m["id"])
+            print(name, "->", (json.dumps(m)[:160] if name == "evaluate" else ("ok" if (m.get("result") or {}).get("data") else m)))
+        elif m.get("method"):
+            print("event", m["method"], json.dumps(m.get("params"))[:160])
+    print("no reply for:", list(ids.values()) or "none")
+PY
+}
+fail() { echo "SMOKE FAIL: $*" >&2; docker logs "$NAME" 2>&1 | tail -n 80 >&2 || true; diagnose || true; exit 1; }
 cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 

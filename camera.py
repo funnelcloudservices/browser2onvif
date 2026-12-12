@@ -563,9 +563,20 @@ class CameraRuntime:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not self._stop.is_set():
             message = self._cdp.recv_json()
-            if message and message.get("id") in wanted:
+            if not message:
+                continue
+            if message.get("method") == "Page.javascriptDialogOpening":
+                self._dismiss_dialog(message.get("params") or {})
+            elif message.get("id") in wanted:
                 return message
         return None
+
+    def _dismiss_dialog(self, params):
+        """alert() / confirm() / prompt() / beforeunload stop the page from drawing, so Chrome never answers
+        Page.captureScreenshot and the camera freezes. Nobody can click them in a camera window: dismiss them."""
+        kind = params.get("type") or "dialog"
+        self.log(f"{self.name}: the page opened a {kind} dialog; dismissing it so capture can continue.")
+        self._cdp.send("Page.handleJavaScriptDialog", {"accept": kind == "beforeunload"})
 
     def _screenshot_timeout(self, period):
         if not self.latest_jpeg:
@@ -582,6 +593,8 @@ class CameraRuntime:
         self._chrome = self._start_chrome(browser)
         self._cdp = cdp.CdpSocket(cdp.page_websocket(self.cdp_port))
         self._cdp.send("Page.enable")
+        # A dialog the page opened before we attached is reported again on Page.enable; dismiss any leftover too.
+        self._cdp.send("Page.handleJavaScriptDialog", {"accept": False})
         if self.spec.get("view_only") and not self.spec.get("headless"):
             self._cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": SHIELD})
             self._cdp.send("Runtime.evaluate", {"expression": SHIELD})
@@ -952,12 +965,23 @@ class CameraRuntime:
             command += ["--headless=new", "--enable-webgl", "--ignore-gpu-blocklist", "--", self.url]
         else:
             command.append(f"--app={self.url}")
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        # Docker / headless Linux: keep Chromium's own log next to its profile (no window to look at otherwise).
+        chrome_log = subprocess.DEVNULL
+        if platform_compat.linux_runtime():
+            try:
+                chrome_log = open(os.path.join(profile, "chrome.log"), "wb")
+            except OSError:
+                chrome_log = subprocess.DEVNULL
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=chrome_log,
+                start_new_session=True,
+            )
+        finally:
+            if chrome_log is not subprocess.DEVNULL:
+                chrome_log.close()
         # If the profile is already in use, Chrome hands the request to that
         # instance and exits at once. Do not mistake the old instance's debug
         # port for ours.
