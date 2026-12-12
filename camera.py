@@ -151,6 +151,18 @@ def screencap_command(helper, spec, fps):
         command += ["--title", title]
     return command + common + ["--no-cursor"]
 
+# Headless cameras: nobody can click a dialog, and an open alert() / confirm() / prompt() stops the page from drawing
+# (and from answering CDP at all), so these become no-ops before any page script runs.
+NO_DIALOGS = """
+(() => {
+  try {
+    window.alert = () => undefined;
+    window.confirm = () => false;
+    window.prompt = () => null;
+  } catch (_) {}
+})();
+"""
+
 SHIELD = """
 (() => {
   const id = 'browser2onvif-shield';
@@ -593,8 +605,14 @@ class CameraRuntime:
         self._chrome = self._start_chrome(browser)
         self._cdp = cdp.CdpSocket(cdp.page_websocket(self.cdp_port))
         self._cdp.send("Page.enable")
-        # A dialog the page opened before we attached is reported again on Page.enable; dismiss any leftover too.
-        self._cdp.send("Page.handleJavaScriptDialog", {"accept": False})
+        headless = bool(self.spec.get("headless") or chrome_forced_headless())
+        if headless:
+            # The page has not loaded yet (Chrome started on about:blank): no-op its dialogs, then open it.
+            self._cdp_call("Page.addScriptToEvaluateOnNewDocument", {"source": NO_DIALOGS})
+            self._cdp.send("Page.navigate", {"url": self.url})
+        else:
+            # A dialog the page opened before we attached: dismiss it (later ones are dismissed in _cdp_wait).
+            self._cdp.send("Page.handleJavaScriptDialog", {"accept": False})
         if self.spec.get("view_only") and not self.spec.get("headless"):
             self._cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": SHIELD})
             self._cdp.send("Runtime.evaluate", {"expression": SHIELD})
@@ -962,7 +980,8 @@ class CameraRuntime:
         ]
         command += chrome_platform_args()
         if self.spec.get("headless") or chrome_forced_headless():
-            command += ["--headless=new", "--enable-webgl", "--ignore-gpu-blocklist", "--", self.url]
+            # Start blank: the page is opened over CDP once the dialog guard is installed (see _start_capture).
+            command += ["--headless=new", "--enable-webgl", "--ignore-gpu-blocklist", "--", "about:blank"]
         else:
             command.append(f"--app={self.url}")
         # Docker / headless Linux: keep Chromium's own log next to its profile (no window to look at otherwise).
