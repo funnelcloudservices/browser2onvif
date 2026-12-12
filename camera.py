@@ -29,6 +29,10 @@ WIDTH = 1280
 HEIGHT = 720
 FPS = 10  # webpage cameras (unchanged)
 SCREENSHOT_TIMEOUT = 0.3  # seconds to wait for Chrome's screenshot reply before moving on
+# Headless Chromium in Docker renders on the CPU (SwiftShader), so one screenshot can take well over a second.
+DOCKER_SCREENSHOT_TIMEOUT = 2.0
+FIRST_FRAME_TIMEOUT = 5.0  # the first screenshot waits longer: Chrome may still be laying out the page
+SCREENSHOT_STALE_AFTER = 15.0  # give up on an unanswered screenshot request and ask again
 MAX_URL_LENGTH = 2048
 
 SOURCE_TYPES = ("webpage", "window", "display")
@@ -551,13 +555,23 @@ class CameraRuntime:
                 self.detail = "Stopped"
 
     def _cdp_call(self, method, params, timeout=2):
-        request_id = self._cdp.send(method, params)
+        return self._cdp_wait(self._cdp.send(method, params), timeout)
+
+    def _cdp_wait(self, request_ids, timeout):
+        """Wait for the reply to one of request_ids (an int or a set). Other messages are dropped."""
+        wanted = request_ids if isinstance(request_ids, (set, frozenset)) else {request_ids}
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not self._stop.is_set():
             message = self._cdp.recv_json()
-            if message and message.get("id") == request_id:
+            if message and message.get("id") in wanted:
                 return message
         return None
+
+    def _screenshot_timeout(self, period):
+        if not self.latest_jpeg:
+            return max(period, FIRST_FRAME_TIMEOUT)
+        base = DOCKER_SCREENSHOT_TIMEOUT if platform_compat.is_docker() else SCREENSHOT_TIMEOUT
+        return max(period, base)
 
     def _start_capture(self, binary, browser):
         if self.source_type != "webpage":
@@ -735,15 +749,31 @@ class CameraRuntime:
         # flashes green bars across the window. A finished screenshot does not.
         period = 1.0 / self.fps
         next_tick = time.monotonic()
+        # At most one screenshot request is in flight. A slow reply (CPU rendering in Docker) is still
+        # accepted on a later tick instead of being discarded for a newer request id, so capture never
+        # falls permanently out of sync; meanwhile the last good frame keeps the stream at a steady rate.
+        pending = set()
+        pending_since = 0.0
         while not self._stop.is_set():
             if self._chrome and self._chrome.poll() is not None:
                 raise RuntimeError("Chrome quit.")
             self._check_encoder()
-            message = self._cdp_call(
-                "Page.captureScreenshot",
-                {"format": "jpeg", "quality": 60, "fromSurface": True, "optimizeForSpeed": True},
-                timeout=max(period, SCREENSHOT_TIMEOUT),
-            )
+            now = time.monotonic()
+            if pending and now - pending_since > SCREENSHOT_STALE_AFTER:
+                # Chrome never answered; ask again but still accept the old reply if it turns up.
+                self.log(f"{self.name}: screenshot reply overdue; asking again.")
+                pending_since = 0.0
+            if not pending or pending_since == 0.0:
+                pending.add(self._cdp.send(
+                    "Page.captureScreenshot",
+                    {"format": "jpeg", "quality": 60, "fromSurface": True, "optimizeForSpeed": True},
+                ))
+                pending_since = now
+                while len(pending) > 4:
+                    pending.discard(min(pending))
+            message = self._cdp_wait(pending, self._screenshot_timeout(period))
+            if message:
+                pending.clear()
             raw = ((message or {}).get("result") or {}).get("data")
             if raw:
                 self.latest_jpeg = base64.b64decode(raw)

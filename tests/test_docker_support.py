@@ -494,5 +494,54 @@ readme = read("README.md")
 ok("## Docker (Alpha)" in readme and "docs/DOCKER.md" in readme and "Alpha Build" in readme and "/issues" in readme, "README: Docker section and Alpha Build notice")
 ok("Docker image" in read("THIRD_PARTY_NOTICES.md") and "GPL" in read("THIRD_PARTY_NOTICES.md"), "THIRD_PARTY_NOTICES documents the Debian ffmpeg license")
 
+section("slow CPU screenshots (Docker) never fall out of sync")
+
+
+class _SlowCdp:
+    """Answers each Page.captureScreenshot only after delay seconds, like SwiftShader in a container."""
+
+    def __init__(self, delay):
+        self.delay, self.next_id, self.queue, self.sent = delay, 0, [], 0
+
+    def send(self, method, params=None):
+        self.next_id += 1
+        self.sent += 1
+        self.queue.append((time.monotonic() + self.delay, self.next_id))
+        return self.next_id
+
+    def recv_json(self):
+        time.sleep(0.01)
+        if self.queue and self.queue[0][0] <= time.monotonic():
+            _, rid = self.queue.pop(0)
+            return {"id": rid, "result": {"data": base64.b64encode(b"jpeg-%d" % rid).decode()}}
+        return None
+
+
+def _run_slow_capture(delay, seconds, docker):
+    cam = camera.CameraRuntime.__new__(camera.CameraRuntime)
+    cam.name, cam.source_type, cam.fps, cam.frames, cam.latest_jpeg = "Slow", "webpage", 10, 0, b""
+    cam._needs_scale, cam._chrome, cam._stop, cam._cdp = True, None, threading.Event(), _SlowCdp(delay)
+    cam.log = lambda *a, **k: None
+    cam._check_encoder = lambda: None
+    written = []
+    cam._write_frame = written.append
+    old = platform_compat.is_docker
+    platform_compat.is_docker = lambda: docker
+    try:
+        threading.Timer(seconds, cam._stop.set).start()
+        cam._capture_loop()
+    finally:
+        platform_compat.is_docker = old
+    return cam, written
+
+
+cam, written = _run_slow_capture(0.6, 2.5, True)
+ok(cam.frames > 0 and written, "a 0.6 s screenshot (6x the frame period) still yields frames")
+ok(len(set(written)) >= 2, "later slow replies are accepted, not discarded for a newer request id")
+ok(cam._cdp.sent <= 6, "only one screenshot request in flight at a time (%d sent)" % cam._cdp.sent)
+cam, written = _run_slow_capture(0.6, 2.5, False)
+ok(cam.frames > 0 and len(set(written)) >= 2, "same on desktop with the short 0.3 s wait (stale replies still matched)")
+ok(camera.DOCKER_SCREENSHOT_TIMEOUT >= 2.0 and camera.FIRST_FRAME_TIMEOUT >= camera.DOCKER_SCREENSHOT_TIMEOUT, "Docker screenshot wait >= 2 s; first frame waits longer")
+
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
