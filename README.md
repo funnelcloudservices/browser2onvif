@@ -246,6 +246,14 @@ docker compose exec browser2onvif cat /data/ui-token   # then open http://<docke
 * Settings, logs, Chromium profiles and secrets (0600 `secrets.json`) live in the `/data` volume.
 * GPU encoding: pass `/dev/dri` (Intel / AMD VA-API) or use the NVIDIA runtime; without a GPU it falls back to software H.264.
 
+### Unraid (3 steps)
+
+1. Copy [`unraid/browser2onvif.xml`](unraid/browser2onvif.xml) to `/boot/config/plugins/dockerMan/templates-user/my-Browser2ONVIF.xml` on the Unraid flash drive
+   (`curl -fsSL https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/unraid/browser2onvif.xml -o /boot/config/plugins/dockerMan/templates-user/my-Browser2ONVIF.xml`).
+   Or skip the template and fill in `ghcr.io/funnelcloudservices/browser2onvif:alpha` directly in **Add Container**.
+2. **Docker** -> **Add Container** -> choose the **Browser2ONVIF** template. For **UniFi Protect** set Network Type to **Custom: br0** with a fixed IP (one container per camera); for Frigate / Blue Iris keep Bridge and set *Advertise IP* to the Unraid server's IP.
+3. **Apply**, open the WebUI, and enter the token from `/mnt/user/appdata/browser2onvif/ui-token`.
+
 Full guide with Unraid steps, every environment variable and GPU passthrough: [docs/DOCKER.md](docs/DOCKER.md).
 
 ## Licenses and third-party notices

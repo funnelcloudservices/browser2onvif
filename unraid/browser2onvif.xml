@@ -1,0 +1,39 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Browser2ONVIF</Name>
+  <Repository>ghcr.io/funnelcloudservices/browser2onvif:alpha</Repository>
+  <Registry>https://github.com/funnelcloudservices/browser2onvif/pkgs/container/browser2onvif</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/funnelcloudservices/browser2onvif/issues</Support>
+  <Project>https://funnelcloudservices.github.io/browser2onvif-site/</Project>
+  <Overview>Browser2ONVIF (Early Alpha) turns webpages (weather radar, flight tracker, dashboards) into virtual ONVIF/RTSP cameras that UniFi Protect, Frigate, Blue Iris and Home Assistant can use. Headless Chromium renders each page, FFmpeg encodes H.264. Webpage capture only (no desktop window capture in Docker).&#13;
+&#13;
+UNIFI PROTECT: Protect wants one IP address per camera. Change Network Type to "Custom: br0", assign a static LAN IP, and run one container per Protect camera. Leave B2O_ADVERTISE_IP blank on br0.&#13;
+&#13;
+FRIGATE / BLUE IRIS / HOME ASSISTANT: keep Network Type "Bridge", set B2O_ADVERTISE_IP to your Unraid server's LAN IP, and add cameras by URL (rtsp://SERVER-IP:8600/live, then 8601, ...).&#13;
+&#13;
+The web UI needs an access token. Leave B2O_UI_TOKEN blank and one is generated and saved in the appdata folder (file ui-token). Alpha builds expire 30 days after they are built.</Overview>
+  <Category>Security: Network:Other MediaApp:Video</Category>
+  <WebUI>http://[IP]:[PORT:8090]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/unraid/browser2onvif.xml</TemplateURL>
+  <Icon>https://funnelcloudservices.github.io/browser2onvif-site/assets/icon-256.png</Icon>
+  <ExtraParams>--user 99:100 --shm-size=512m</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="AppData" Target="/data" Default="/mnt/user/appdata/browser2onvif" Mode="rw" Description="Settings, logs, Chromium profiles, secrets and the generated web UI token (ui-token). Use one folder per container." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/browser2onvif</Config>
+  <Config Name="Web UI Port" Target="8090" Default="8090" Mode="tcp" Description="Web UI (needs the access token)." Type="Port" Display="always" Required="true" Mask="false">8090</Config>
+  <Config Name="ONVIF Port" Target="8100" Default="8100" Mode="tcp" Description="ONVIF device service for camera 1. Camera 2 uses 8101, and so on (add more port mappings as needed)." Type="Port" Display="always" Required="false" Mask="false">8100</Config>
+  <Config Name="RTSP Port" Target="8600" Default="8600" Mode="tcp" Description="RTSP stream for camera 1 (rtsp://SERVER-IP:8600/live). Camera 2 uses 8601, and so on (add more port mappings as needed). Use RTSP over TCP." Type="Port" Display="always" Required="false" Mask="false">8600</Config>
+  <Config Name="Advertise IP" Target="B2O_ADVERTISE_IP" Default="" Mode="" Description="Address put in the ONVIF / RTSP URLs. Bridge mode: your Unraid server's LAN IP. Leave blank on Custom: br0 (the container's own IP is used)." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Web UI Token" Target="B2O_UI_TOKEN" Default="" Mode="" Description="Optional, 16+ characters. Leave blank to auto-generate and save it in /data/ui-token." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Web UI Password" Target="B2O_UI_PASSWORD" Default="" Mode="" Description="Optional. Adds an HTTP Basic sign-in (user admin) on top of the token." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Time Zone" Target="TZ" Default="America/New_York" Mode="" Description="Time zone for log timestamps." Type="Variable" Display="advanced" Required="false" Mask="false">America/New_York</Config>
+  <Config Name="GPU (Intel QuickSync / VA-API)" Target="/dev/dri" Default="" Mode="" Description="Optional. Pass /dev/dri for hardware H.264 on Intel (or AMD) GPUs; leave empty for software encoding." Type="Device" Display="advanced" Required="false" Mask="false"/>
+</Container>

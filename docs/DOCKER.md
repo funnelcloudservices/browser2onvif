@@ -17,7 +17,7 @@ H.264, and every camera gets its own ONVIF (8100+) and RTSP (8600+) port. The we
 | Updates | In-app download | `docker compose pull && docker compose up -d` |
 
 Images: `ghcr.io/funnelcloudservices/browser2onvif` for `linux/amd64` and `linux/arm64` (tags: the version, `alpha` / `beta` for test builds,
-`latest` for releases). While the repository is private, run `docker login ghcr.io` first, or build locally with `docker build -t browser2onvif .`.
+`latest` for releases). You can also build locally with `docker build -t browser2onvif .`.
 
 ## Quick start (Docker Compose)
 
@@ -39,17 +39,30 @@ camera and press Start. The compose file has three services; pick one:
 
 ## Unraid
 
-1. **Docker** tab -> **Add Container** (or use Compose Manager with the file above).
-2. Repository: `ghcr.io/funnelcloudservices/browser2onvif:alpha`.
-3. Network type:
-   * **Custom: br0** with a fixed IP (for example 192.168.1.210) for **UniFi Protect** (one container per Protect camera), or
-   * **Host** / **Bridge** for Frigate or Blue Iris (bridge: map 8090, 8100-8107 and 8600-8607).
-4. Path: container `/data` -> host `/mnt/user/appdata/browser2onvif` (one folder per container).
-5. Extra Parameters: `--user 99:100 --shm-size=512m` (Unraid's nobody:users owns appdata), or `chown 1000:1000` the folder.
-6. Variables (optional): `B2O_ADVERTISE_IP` (bridge mode: the Unraid server's IP), `B2O_UI_PASSWORD`, `TZ`.
-7. Intel iGPU: add Device `/dev/dri`. NVIDIA: install the Nvidia Driver plugin, add `--runtime=nvidia` and the variables
-   `NVIDIA_VISIBLE_DEVICES=all`, `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`.
-8. Open the WebUI on port 8090; the token is in `/mnt/user/appdata/browser2onvif/ui-token`.
+A ready-made template is in the repository: [`unraid/browser2onvif.xml`](../unraid/browser2onvif.xml)
+(raw: https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/unraid/browser2onvif.xml).
+
+1. **Add the template.** Open the Unraid terminal and run
+   ```bash
+   mkdir -p /boot/config/plugins/dockerMan/templates-user
+   curl -fsSL https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/unraid/browser2onvif.xml \
+     -o /boot/config/plugins/dockerMan/templates-user/my-Browser2ONVIF.xml
+   ```
+   (or copy the file there by hand). Without the template, use **Docker** -> **Add Container** and enter
+   `ghcr.io/funnelcloudservices/browser2onvif:alpha` as the Repository, then add the path, ports and variables listed below.
+2. **Docker** tab -> **Add Container** -> **Template** dropdown -> pick **Browser2ONVIF**.
+   * **UniFi Protect:** set **Network Type** to **Custom: br0**, give it a fixed IP (for example 192.168.1.210) and leave
+     *Advertise IP* blank. Protect wants one IP per camera, so run one container per Protect camera (own IP, own AppData folder).
+   * **Frigate / Blue Iris / Home Assistant:** keep **Bridge** and set *Advertise IP* to your Unraid server's LAN IP.
+3. Click **Apply**, then open the **WebUI**. The access token is in `/mnt/user/appdata/browser2onvif/ui-token`
+   (or the one you set in *Web UI Token*).
+
+Other settings the template covers: AppData path `/data` -> `/mnt/user/appdata/browser2onvif`, ports 8090 (web UI),
+8100 (ONVIF) and 8600 (RTSP) (add more mappings for more cameras: 8101, 8601, ...), optional `B2O_UI_PASSWORD`, `TZ`,
+and the optional `/dev/dri` device for Intel QuickSync / VA-API hardware H.264. The template also sets
+Extra Parameters `--user 99:100 --shm-size=512m` (Unraid's nobody:users owns appdata; Chromium needs shared memory).
+NVIDIA: install the Nvidia Driver plugin, add `--runtime=nvidia` to Extra Parameters and the variables
+`NVIDIA_VISIBLE_DEVICES=all`, `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`.
 
 Unraid's br0 (macvlan) has one quirk: the Unraid host itself cannot reach containers on br0 unless "Host access to
 custom networks" is enabled in Settings -> Docker. Protect and other LAN devices can.
