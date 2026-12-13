@@ -188,7 +188,7 @@
     head.append(titleWrap, stateLabel);
 
     const meta = el('div', 'card-meta');
-    meta.append(el('span', 'pill ip-pill'), el('span', 'badge src-badge'), el('span', 'badge mode-badge'));
+    meta.append(el('span', 'pill ip-pill'), el('span', 'badge src-badge'), el('span', 'badge mode-badge'), el('span', 'badge res-badge'));
 
     const page = el('div', 'card-url');
 
@@ -245,6 +245,8 @@
     src.textContent = cam.source_label || SOURCE_LABEL[kind] || 'Webpage';
     src.className = 'badge src-badge src-' + kind;
     $('.mode-badge', card).textContent = cam.mode;
+    $('.res-badge', card).textContent = cam.width && cam.height ? cam.width + '\u00d7' + cam.height + ' @ ' + cam.fps + ' fps' : '';
+    $('.res-badge', card).hidden = !(cam.width && cam.height);
     const target = cam.target || cam.url || '';
     $('.card-url', card).textContent = target;
     $('.card-url', card).title = target;
@@ -263,7 +265,7 @@
     toggle.textContent = isActive(cam) ? 'Stop' : 'Start';
     toggle.classList.toggle('btn-primary', !isActive(cam));
     toggle.classList.toggle('btn-secondary', isActive(cam));
-    $('.edit-btn', card).disabled = isActive(cam);
+    $('.edit-btn', card).disabled = false;   // a running camera can have its resolution / frame rate / fit / overlays edited
     const restartBtn = $('.restart-btn', card);
     restartBtn.hidden = cam.state !== 'running' && cam.state !== 'error';
     const preview = $('.card-preview', card);
@@ -407,6 +409,71 @@
   }
 
   // ---------- modal ----------
+  // Per-camera stream quality presets (width x height). The value is "WxH" or "custom".
+  const RES_PRESETS = [
+    ['1280x720', '1280 \u00d7 720 (720p HD)'],
+    ['1920x1080', '1920 \u00d7 1080 (1080p Full HD)'],
+    ['2560x1440', '2560 \u00d7 1440 (1440p QHD)'],
+    ['3840x2160', '3840 \u00d7 2160 (4K UHD)'],
+    ['2560x1080', '2560 \u00d7 1080 (Ultrawide 21:9)'],
+    ['3440x1440', '3440 \u00d7 1440 (Ultrawide QHD)'],
+    ['custom', 'Custom\u2026'],
+  ];
+  const FPS_CHOICES = { webpage: [1, 2, 5, 10, 15, 20, 24, 30], screen: [5, 10, 15, 20, 24, 30] };
+  const FPS_DEFAULT = { webpage: 10, screen: 15 };
+  const RES_LIMITS = { minW: 320, maxW: 4096, minH: 240, maxH: 2160 };
+
+  function fillStreamControls() {
+    const res = $('#camRes');
+    if (!res.options.length) RES_PRESETS.forEach(([value, label]) => res.append(new Option(label, value)));
+  }
+
+  function fillFpsChoices(kind, value) {
+    const list = FPS_CHOICES[kind === 'webpage' ? 'webpage' : 'screen'];
+    const select = $('#camFps');
+    const wanted = list.includes(Number(value)) ? Number(value) : FPS_DEFAULT[kind === 'webpage' ? 'webpage' : 'screen'];
+    select.textContent = '';
+    list.forEach((n) => select.append(new Option(n + ' fps', String(n))));
+    // A frame rate typed into cameras.json by hand that is not a preset is still shown, not silently changed.
+    if (value && !list.includes(Number(value)) && Number(value) > 0) { select.append(new Option(Number(value) + ' fps', String(Number(value)))); select.value = String(Number(value)); }
+    else select.value = String(wanted);
+  }
+
+  function setResolution(width, height) {
+    const key = width + 'x' + height;
+    const preset = RES_PRESETS.some(([value]) => value === key);
+    $('#camRes').value = preset ? key : 'custom';
+    $('#camWidth').value = preset ? '' : String(width);
+    $('#camHeight').value = preset ? '' : String(height);
+    syncCustomRes();
+  }
+
+  function syncCustomRes() {
+    const custom = $('#camRes').value === 'custom';
+    $('#camCustomRes').hidden = !custom;
+    if (custom && !$('#camWidth').value) {
+      $('#camWidth').value = '1920';
+      $('#camHeight').value = '1080';
+    }
+  }
+
+  // Width and height from the form, validated and rounded down to even numbers (H.264 needs even sizes).
+  function readResolution() {
+    let width;
+    let height;
+    if ($('#camRes').value === 'custom') {
+      width = Number($('#camWidth').value);
+      height = Number($('#camHeight').value);
+      if (!Number.isFinite(width) || !Number.isFinite(height) || !$('#camWidth').value || !$('#camHeight').value) throw new Error('Enter a width and a height.');
+      if (width < RES_LIMITS.minW || width > RES_LIMITS.maxW) throw new Error('Width must be between ' + RES_LIMITS.minW + ' and ' + RES_LIMITS.maxW + '.');
+      if (height < RES_LIMITS.minH || height > RES_LIMITS.maxH) throw new Error('Height must be between ' + RES_LIMITS.minH + ' and ' + RES_LIMITS.maxH + '.');
+      width = Math.floor(width); height = Math.floor(height);
+    } else {
+      [width, height] = $('#camRes').value.split('x').map(Number);
+    }
+    return { width: width - (width % 2), height: height - (height % 2) };
+  }
+
   // Source picker state for App Window / Display cameras.
   const picker = { source: 'webpage', sources: null, loading: false, selected: null, saved: null, autoName: '' };
 
@@ -420,6 +487,11 @@
     const screen = picker.source !== 'webpage';
     $('#cameraForm').classList.toggle('screen-mode', screen);
     $('#screenFields').hidden = !screen;
+    // The frame-rate choices differ: a webpage can run as slow as 1 fps, screen capture starts at 5.
+    if ($('#camFps').options.length === 0 || picker.fpsKind !== (screen ? 'screen' : 'webpage')) {
+      picker.fpsKind = screen ? 'screen' : 'webpage';
+      fillFpsChoices(picker.fpsKind, 0);   // each source type starts at its own default (webpage 10, screen 15)
+    }
     $('#pickerLabel').textContent = picker.source === 'display' ? 'Display' : 'App Window';
     $('#camName').placeholder = screen ? (picker.source === 'display' ? 'Display 1' : 'Safari \u2014 Radar') : 'Weather Radar';
     if (picker.selected && picker.selected.kind !== picker.source) picker.selected = null;
@@ -828,8 +900,16 @@
     $('#camViewOnly').checked = cam ? !!cam.view_only : false;
     $('#camDedicated').checked = cam ? !!cam.dedicated_ip : true;
     const kind = (cam && cam.source_type) || 'webpage';
-    $('#camFps').value = String(cam && kind !== 'webpage' ? cam.fps : 15);
-    if (!$('#camFps').value) $('#camFps').value = '15';
+    fillStreamControls();
+    picker.fpsKind = kind === 'webpage' ? 'webpage' : 'screen';
+    fillFpsChoices(picker.fpsKind, cam ? cam.fps : 0);
+    setResolution(cam && cam.width ? cam.width : 1280, cam && cam.height ? cam.height : 720);
+    $('#camFit').value = cam && cam.fit === 'stretch' ? 'stretch' : 'fit';
+    // A running camera can only have its stream quality changed (saving restarts it); everything else is locked.
+    const live = !!(cam && isActive(cam));
+    $('#cameraForm').classList.toggle('live-edit', live);
+    $('#camLiveNote').hidden = !live;
+    ['#camName', '#camUrl', '#camHeadless', '#camViewOnly', '#camDedicated'].forEach((sel) => { $(sel).disabled = live; });
     picker.selected = null;
     picker.saved = null;
     picker.autoName = '';
@@ -857,17 +937,22 @@
     const name = $('#camName').value.trim();
     const dedicated = $('#camDedicated').checked;
     if (kind === 'webpage') {
-      const body = { name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated, overlays: overlayBody() };
+      const body = Object.assign({ name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated, overlays: overlayBody() }, streamBody());
       if (!body.name || !body.url) throw new Error('Name and webpage are both required.');
       return body;
     }
     const sel = picker.selected && picker.selected.kind === kind ? picker.selected.item : null;
     if (!sel) throw new Error(kind === 'display' ? 'Pick a display.' : 'Pick an app window.');
     if (!name) throw new Error('Name is required.');
-    const fps = parseInt($('#camFps').value, 10) || 15;
+    const stream = streamBody();
     const overlays = overlayBody();
-    if (kind === 'display') return { source_type: 'display', name, display_id: sel.id, display_name: sel.name, fps, dedicated_ip: dedicated, overlays };
-    return { source_type: 'window', name, window_id: sel.id, app_name: sel.app, bundle_id: sel.bundle_id, window_title: sel.title, fps, dedicated_ip: dedicated, overlays };
+    if (kind === 'display') return Object.assign({ source_type: 'display', name, display_id: sel.id, display_name: sel.name, dedicated_ip: dedicated, overlays }, stream);
+    return Object.assign({ source_type: 'window', name, window_id: sel.id, app_name: sel.app, bundle_id: sel.bundle_id, window_title: sel.title, dedicated_ip: dedicated, overlays }, stream);
+  }
+
+  function streamBody() {
+    const size = readResolution();
+    return { width: size.width, height: size.height, fps: parseInt($('#camFps').value, 10) || FPS_DEFAULT[picker.fpsKind], fit: $('#camFit').value };
   }
 
   async function saveModal(event) {
@@ -1005,7 +1090,7 @@
   }
 
   const cameraSignature = () => state.cameras
-    .map((c) => [c.id, c.name, c.ip, c.state, c.fps, c.ports && c.ports.onvif, c.ports && c.ports.rtsp].join('|')).join(';') +
+    .map((c) => [c.id, c.name, c.ip, c.state, c.fps, c.width, c.height, c.fit, c.ports && c.ports.onvif, c.ports && c.ports.rtsp].join('|')).join(';') +
     '#' + [(state.onvifCreds || {}).username, (state.onvifCreds || {}).has_custom_password, (state.onvifCreds || {}).require_auth].join('|');
 
   async function loadNvrConfigs(force) {
@@ -1883,6 +1968,7 @@
     $('#stopAll').addEventListener('click', () => run(() => api('/api/cameras/stop-all', { method: 'POST' }), 'Stopping all cameras'));
 
     $('#cameraForm').addEventListener('submit', saveModal);
+    $('#camRes').addEventListener('change', syncCustomRes);
     $('#camCancel').addEventListener('click', closeModal);
     initOverlays();
     $$('[data-source]').forEach((b) => b.addEventListener('click', () => setSource(b.dataset.source)));

@@ -658,10 +658,14 @@ try:
     camera.encoder_names.cache_clear(); camera.subprocess.run = enc_run
     started = {}
     camera.subprocess.Popen = lambda command, **kw: (started.__setitem__("cmd", command), FakeProc())[1]
-    web = camera.CameraRuntime({"id": "dddddddd-0000-0000-0000-000000000001", "name": "W", "url": "https://example.com"}, log)
+    web = camera.CameraRuntime({"id": "dddddddd-0000-0000-0000-000000000001", "name": "W", "url": "https://example.com", "headless": True}, log)
     web._start_ffmpeg("/fake/ffmpeg3")
     ok("h264_videotoolbox" in started["cmd"] and "libx264" not in started["cmd"] and "-realtime" in started["cmd"], "webpage camera encodes with h264_videotoolbox on a Mac")
-    ok("-vf" not in started["cmd"] and "-x264-params" not in started["cmd"], "no scale/pad filter for webpage frames that already match 1280x720")
+    ok("-vf" not in started["cmd"] and "-x264-params" not in started["cmd"], "no scale/pad filter for headless webpage frames that already match 1280x720")
+    visible = camera.CameraRuntime({"id": "dddddddd-0000-0000-0000-000000000009", "name": "V", "url": "https://example.com"}, log)
+    visible._follows_window = visible._needs_scale = True   # a visible Chrome window can be dragged to any size
+    visible._start_ffmpeg("/fake/ffmpeg3")
+    ok("-vf" in started["cmd"], "a visible (resizable) Chrome window always gets the fit scaler")
     ok(started["cmd"][started["cmd"].index("-framerate") + 1] == str(web.fps), "ffmpeg input rate equals the capture rate")
     win = camera.CameraRuntime({"id": "dddddddd-0000-0000-0000-000000000002", "name": "Win", "source_type": "window", "window_id": 5, "app_name": "A", "fps": 15}, log)
     win._start_ffmpeg("/fake/ffmpeg3")

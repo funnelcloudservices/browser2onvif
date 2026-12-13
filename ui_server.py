@@ -291,7 +291,10 @@ class Controller:
                 "source_type": kind,
                 "source_label": SOURCE_LABEL[kind],
                 "target": source_target(spec),
-                "fps": camera.screen_fps(spec) if screen else camera.FPS,
+                "fps": camera.stream_fps(spec),
+                "width": camera.stream_size(spec)[0],
+                "height": camera.stream_size(spec)[1],
+                "fit": camera.stream_fit(spec),
                 "display_id": spec.get("display_id") if kind == "display" else None,
                 "display_name": spec.get("display_name", "") if kind == "display" else "",
                 "window_id": spec.get("window_id") if kind == "window" else None,
@@ -303,6 +306,7 @@ class Controller:
                 "dedicated_ip": bool(spec.get("dedicated_ip", True)),
                 "overlays": overlays.normalize_overlays(spec.get("overlays")),
                 "mode": f"{camera.screen_fps(spec)} fps" if screen else app_core.mode_text(spec),
+                "resolution": "{}\u00d7{} @ {} fps".format(*camera.stream_size(spec), camera.stream_fps(spec)),
                 "state": state,
                 "detail": runtime.detail if runtime else "",
                 "ip": runtime.advertised_ip if live else "",
@@ -367,6 +371,7 @@ class Controller:
             "view_only": bool(body.get("view_only", False)),
             "dedicated_ip": bool(body.get("dedicated_ip", True)),
         }
+        Controller.add_stream_settings(spec, body, "webpage")
         return Controller.add_overlays(spec, body)
 
     @staticmethod
@@ -378,16 +383,24 @@ class Controller:
         return spec
 
     @staticmethod
+    def add_stream_settings(spec, body, kind):
+        """Validate and store the per-camera resolution / frame rate / fit. Fields the request leaves out are not
+        written, so an entry without them keeps the original stream (1280x720; 10 fps webpage, 15 fps screen)."""
+        size = camera.clean_resolution(body)
+        if size:
+            spec["width"], spec["height"] = size
+        fps = camera.clean_fps(body, kind)
+        if fps is not None:
+            spec["fps"] = fps
+        fit = camera.clean_fit(body)
+        if fit:
+            spec["fit"] = fit
+
+    @staticmethod
     def clean_screen_spec(body, kind, camera_id=None):
         name = _text(body.get("name"), 120)
         if not name:
             raise ValueError("Name is required.")
-        try:
-            fps = int(body.get("fps") or camera.SCREEN_FPS_DEFAULT)
-        except (TypeError, ValueError):
-            raise ValueError("Frame rate must be a number.")
-        if not camera.SCREEN_FPS_MIN <= fps <= camera.SCREEN_FPS_MAX:
-            raise ValueError("Frame rate must be between 5 and 30.")
         spec = {
             "id": camera_id or str(uuid.uuid4()),
             "name": name,
@@ -404,7 +417,8 @@ class Controller:
             spec["window_title"] = _text(body.get("window_title"), 300)
             if not spec["app_name"] and not spec["bundle_id"]:
                 raise ValueError("Pick an app window.")
-        spec["fps"] = fps
+        Controller.add_stream_settings(spec, body, kind)
+        spec.setdefault("fps", camera.SCREEN_FPS_DEFAULT)
         spec["dedicated_ip"] = bool(body.get("dedicated_ip", True))
         return Controller.add_overlays(spec, body)
 
@@ -499,15 +513,20 @@ class Controller:
             if not spec:
                 raise LookupError("No camera with that id.")
             runtime = self.runtimes.get(camera_id)
-            if runtime and runtime.state in ACTIVE:
-                raise RuntimeError("Stop this camera before editing it.")
+            live = bool(runtime and runtime.state in ACTIVE)
             updated = self.clean_spec(body, camera_id)
+            if live and not self.stream_only_change(spec, updated):
+                raise RuntimeError("Stop this camera before changing its source, name or network settings. "
+                                   "Resolution, frame rate, fit and overlays can be changed while it runs.")
             cameras = self.config["cameras"]
             for index, item in enumerate(cameras):
                 if item["id"] == camera_id:
                     cameras[index] = updated
             self.save()
         self.log(f"Saved {updated['name']}.")
+        if live:
+            # Resolution / frame rate / fit apply on a clean restart of just this camera (same address and ports).
+            self.background(self.restart, updated, name=f"restart-{updated['name']}")
         return updated
 
     # ---- overlay images ----
@@ -539,6 +558,14 @@ class Controller:
             raise RuntimeError("This image is used by " + ", ".join(users) + ". Remove it from those overlays first.")
         overlays.delete_asset(name)
         self.log("Deleted an overlay image.")
+
+    STREAM_KEYS = ("width", "height", "fps", "fit", "overlays")
+
+    @staticmethod
+    def stream_only_change(old, new):
+        """True when the two entries differ only in resolution / frame rate / fit / overlays (safe to apply on a live camera)."""
+        keys = (set(old) | set(new)) - set(Controller.STREAM_KEYS)
+        return all(old.get(key) == new.get(key) for key in keys)
 
     def remove_camera(self, camera_id):
         spec = self.find(camera_id)
@@ -690,6 +717,7 @@ class Controller:
                 ip, owns, iface = runtime.advertised_ip, runtime.owns_alias, runtime.alias_iface
                 self.log(f"Restarting {spec['name']}.")
                 runtime.stop(self.discovery, release_alias=False)
+                runtime.apply_spec(spec)   # picks up an edited resolution / frame rate / fit
                 runtime.start(self.discovery, ip, owns, iface)
         if restart_fresh:
             self.start_many([spec])
@@ -1071,8 +1099,8 @@ class Controller:
                 "ip": item["ip"],
                 "onvif_port": item["ports"]["onvif"],
                 "rtsp_port": item["ports"]["rtsp"],
-                "width": camera.WIDTH,
-                "height": camera.HEIGHT,
+                "width": item["width"],
+                "height": item["height"],
                 "fps": item["fps"],
             })
         return infos

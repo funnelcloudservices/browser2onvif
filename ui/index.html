@@ -361,15 +361,35 @@
           <div id="capList" class="cap-list" role="listbox" aria-labelledby="pickerLabel"></div>
           <div id="capStatus" class="cap-status" aria-live="polite"></div>
         </div>
-        <label class="field fps-field">
-          <span class="field-label">Frame rate</span>
-          <select id="camFps" class="select">
-            <option value="10">10 fps</option>
-            <option value="15" selected>15 fps</option>
-            <option value="24">24 fps</option>
-            <option value="30">30 fps</option>
-          </select>
-        </label>
+      </div>
+      <div class="field stream-settings">
+        <span class="field-label">Stream quality</span>
+        <div class="stream-grid">
+          <label class="stream-item">
+            <span class="stream-label">Resolution</span>
+            <select id="camRes" class="select" aria-label="Resolution"></select>
+          </label>
+          <label class="stream-item">
+            <span class="stream-label">Frame rate</span>
+            <select id="camFps" class="select" aria-label="Frame rate"></select>
+          </label>
+          <label class="stream-item">
+            <span class="stream-label">Fit</span>
+            <select id="camFit" class="select" aria-label="Fit">
+              <option value="fit">Fit (black bars)</option>
+              <option value="stretch">Stretch to fill</option>
+            </select>
+          </label>
+        </div>
+        <div id="camCustomRes" class="custom-res" hidden>
+          <label class="stream-item"><span class="stream-label">Width (320&ndash;4096)</span>
+            <input id="camWidth" type="number" inputmode="numeric" min="320" max="4096" step="2" placeholder="1920"></label>
+          <span class="custom-res-x" aria-hidden="true">&times;</span>
+          <label class="stream-item"><span class="stream-label">Height (240&ndash;2160)</span>
+            <input id="camHeight" type="number" inputmode="numeric" min="240" max="2160" step="2" placeholder="1080"></label>
+        </div>
+        <div id="camStreamHint" class="hint stream-hint">Fit keeps the picture's shape and adds black bars; Stretch fills the whole frame. Higher resolutions and frame rates use more CPU and network bandwidth.</div>
+        <div id="camLiveNote" class="hint stream-hint live-note" hidden>This camera is running. Only resolution, frame rate, fit and overlays can be changed now; saving restarts the camera.</div>
       </div>
       <div class="toggles">
         <label class="setting compact webpage-only">

@@ -175,6 +175,7 @@ def summary(ctl):
         "camera_count": len(specs),
         "running_cameras": running,
         "source_types": types,
+        "streams": ["{}x{} @ {} fps".format(*camera.stream_size(spec), camera.stream_fps(spec)) for spec in specs],
         "uptime_seconds": int(time.monotonic() - PROCESS_START),
     }
     data["github_issue_url"] = github_issue_url(data)
@@ -243,8 +244,10 @@ def _camera_rows(ctl, terms):
         kind = camera.source_type(spec)
         rows[f"cam_{index}"] = {
             "source_type": kind,
-            "resolution": f"{camera.WIDTH}x{camera.HEIGHT}",
-            "fps": camera.screen_fps(spec) if kind != "webpage" else camera.FPS,
+            "resolution": "{}x{}".format(*camera.stream_size(spec)),
+            "fps": camera.stream_fps(spec),
+            "fit": camera.stream_fit(spec),
+            "stream": "{}x{} @ {} fps".format(*camera.stream_size(spec), camera.stream_fps(spec)),
             "encoder": (getattr(runtime, "encoder", "") if runtime else "") or "",
             "state": runtime.state if runtime else "stopped",
             "detail": scrub_text(getattr(runtime, "detail", "") if runtime else "", terms)[:300],

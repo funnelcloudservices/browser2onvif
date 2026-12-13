@@ -236,28 +236,30 @@ def mark_encoder_broken(name):
         _BROKEN.add(name)
 
 
-def encoder_args(encoder, fps, bitrate="2500k"):
+def encoder_args(encoder, fps, bitrate="2500k", level="3.1"):
     """Low-latency, B-frame-free H.264 flags; SPS/PPS repeated on every keyframe for RTSP clients."""
+    kbps = int(str(bitrate)[:-1]) if str(bitrate).lower().endswith("k") and str(bitrate)[:-1].isdigit() else 2500
+    bufsize = f"{max(1, int(round(kbps * 0.4)))}k"   # 1000k at the default 2500k
     gop = str(fps)
     repeat = ["-bsf:v", "dump_extra=freq=keyframe"]
     if encoder == "h264_nvenc":
         return ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-rc", "cbr",
                 "-pix_fmt", "yuv420p", "-profile:v", "baseline", "-g", gop, "-bf", "0", "-forced-idr", "1",
-                "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", "1000k"] + repeat
+                "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bufsize] + repeat
     if encoder == "h264_qsv":
         return ["-c:v", "h264_qsv", "-preset", "veryfast", "-look_ahead", "0", "-async_depth", "1",
                 "-pix_fmt", "nv12", "-profile:v", "main", "-g", gop, "-bf", "0",
-                "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", "1000k"] + repeat
+                "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bufsize] + repeat
     if encoder == "h264_amf":
         return ["-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr",
                 "-pix_fmt", "yuv420p", "-profile:v", "main", "-g", gop, "-bf", "0",
-                "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", "1000k"] + repeat
+                "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bufsize] + repeat
     if encoder == "libopenh264":
         import platform_compat
         return platform_compat.openh264_args(fps, bitrate)
     return ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
-            "-profile:v", "baseline", "-level", "3.1", "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
-            "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", "1000k",
+            "-profile:v", "baseline", "-level", level, "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
+            "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bufsize,
             "-x264-params", "repeat-headers=1:annexb=1:sliced-threads=0:slices=1"]
 
 
@@ -564,15 +566,18 @@ def has_ddagrab(binary):
     return code == 0 and " ddagrab " in out
 
 
-def capture_command(binary, spec, fps, width, height, use_ddagrab=False, monitors=None, title_lookup=None):
+def capture_command(binary, spec, fps, width, height, use_ddagrab=False, monitors=None, title_lookup=None, fit="fit"):
     """ffmpeg command that captures a display or window and writes a stream of JPEG frames to stdout.
 
     Display: ddagrab (Desktop Duplication, GPU) when available, else gdigrab on the monitor rectangle.
     Window: gdigrab title=<current window title>. Output is letterboxed to width x height like the Mac helper.
     """
     kind = spec.get("source_type")
-    fit = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-           f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p")
+    if fit == "stretch":
+        fit = f"scale={width}:{height},format=yuvj420p"
+    else:
+        fit = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+               f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p")
     command = [binary, "-hide_banner", "-nostats", "-loglevel", "error"]
     if kind == "display":
         index = max(1, int(spec.get("display_id") or 1)) - 1

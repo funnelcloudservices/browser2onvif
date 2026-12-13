@@ -33,6 +33,7 @@ SCREENSHOT_TIMEOUT = 0.3  # seconds to wait for Chrome's screenshot reply before
 # Headless Chromium in Docker renders on the CPU (SwiftShader), so one screenshot can take well over a second.
 DOCKER_SCREENSHOT_TIMEOUT = 2.0
 FIRST_FRAME_TIMEOUT = 5.0  # the first screenshot waits longer: Chrome may still be laying out the page
+WINDOW_POLL_SECONDS = 0.5  # how often a visible Chrome window's size is checked
 SCREENSHOT_STALE_AFTER = 15.0  # give up on an unanswered screenshot request and ask again
 MAX_URL_LENGTH = 2048
 
@@ -97,6 +98,132 @@ def screen_fps(spec):
     return max(SCREEN_FPS_MIN, min(SCREEN_FPS_MAX, value))
 
 
+# ---- per-camera stream settings (resolution, frame rate, fit) --------------------------------
+# cameras.json entries written before these existed have no width/height/fps/fit: they keep the old fixed
+# 1280x720 stream (10 fps webpage, 15 fps screen sources) because every reader falls back to the defaults.
+MIN_WIDTH, MAX_WIDTH = 320, 4096
+MIN_HEIGHT, MAX_HEIGHT = 240, 2160
+WEB_FPS_MIN, WEB_FPS_MAX = 1, 30
+FIT_MODES = ("fit", "stretch")
+DEFAULT_FIT = "fit"
+BASE_BITRATE_KBPS = 2500  # the bitrate of the original 1280x720 stream; larger streams scale up from it
+# H.264 levels (name, level_idc, max macroblocks per frame, max macroblocks per second), smallest first.
+H264_LEVELS = (
+    ("3.1", 31, 3600, 108000),
+    ("4.0", 40, 8192, 245760),
+    ("4.2", 42, 8704, 522240),
+    ("5.0", 50, 22080, 589824),
+    ("5.1", 51, 36864, 983040),
+    ("5.2", 52, 36864, 2073600),
+)
+
+
+def even_dimension(value):
+    """H.264 yuv420p needs even width and height."""
+    value = int(value)
+    return value - value % 2
+
+
+def fps_limits(kind):
+    return (WEB_FPS_MIN, WEB_FPS_MAX) if kind == "webpage" else (SCREEN_FPS_MIN, SCREEN_FPS_MAX)
+
+
+def clean_resolution(body):
+    """(width, height) from an API body, rounded down to even numbers, or None when the body sets neither.
+
+    Raises ValueError for non-numbers or sizes outside 320x240 .. 4096x2160."""
+    raw_width, raw_height = body.get("width"), body.get("height")
+    if raw_width in (None, "") and raw_height in (None, ""):
+        return None
+    try:
+        if isinstance(raw_width, bool) or isinstance(raw_height, bool):
+            raise ValueError
+        width, height = int(float(raw_width)), int(float(raw_height))
+    except (TypeError, ValueError):
+        raise ValueError("Width and height must be whole numbers.") from None
+    if not MIN_WIDTH <= width <= MAX_WIDTH:
+        raise ValueError(f"Width must be between {MIN_WIDTH} and {MAX_WIDTH}.")
+    if not MIN_HEIGHT <= height <= MAX_HEIGHT:
+        raise ValueError(f"Height must be between {MIN_HEIGHT} and {MAX_HEIGHT}.")
+    return even_dimension(width), even_dimension(height)
+
+
+def clean_fps(body, kind):
+    """The validated frame rate from an API body, or None when a webpage body does not set one."""
+    low, high = fps_limits(kind)
+    raw = body.get("fps")
+    if raw in (None, "") and kind == "webpage":
+        return None
+    try:
+        if isinstance(raw, bool):
+            raise ValueError
+        value = int(raw or SCREEN_FPS_DEFAULT)
+    except (TypeError, ValueError):
+        raise ValueError("Frame rate must be a number.") from None
+    if not low <= value <= high:
+        raise ValueError(f"Frame rate must be between {low} and {high}.")
+    return value
+
+
+def clean_fit(body):
+    """"fit" / "stretch" from an API body, or None when it is not set."""
+    raw = body.get("fit")
+    if raw in (None, ""):
+        return None
+    if raw not in FIT_MODES:
+        raise ValueError("Fit must be 'fit' (keep the aspect ratio) or 'stretch'.")
+    return raw
+
+
+def stream_size(spec):
+    """The camera's configured (width, height); the original 1280x720 when the entry has none (or garbage)."""
+    try:
+        width, height = int(spec.get("width")), int(spec.get("height"))
+    except (TypeError, ValueError):
+        return WIDTH, HEIGHT
+    if not (MIN_WIDTH <= width <= MAX_WIDTH and MIN_HEIGHT <= height <= MAX_HEIGHT):
+        return WIDTH, HEIGHT
+    return even_dimension(width), even_dimension(height)
+
+
+def stream_fps(spec):
+    """Capture / encode frame rate: webpages default to 10, screen sources to 15 (as before)."""
+    if source_type(spec) != "webpage":
+        return screen_fps(spec)
+    try:
+        value = int(spec.get("fps") or FPS)
+    except (TypeError, ValueError):
+        value = FPS
+    return max(WEB_FPS_MIN, min(WEB_FPS_MAX, value))
+
+
+def stream_fit(spec):
+    return spec.get("fit") if spec.get("fit") in FIT_MODES else DEFAULT_FIT
+
+
+def h264_level(width, height, fps):
+    """(name, level_idc) of the smallest H.264 level that can carry width x height at fps."""
+    blocks = ((width + 15) // 16) * ((height + 15) // 16)
+    for name, idc, max_frame, max_rate in H264_LEVELS:
+        if blocks <= max_frame and blocks * fps <= max_rate:
+            return name, idc
+    return H264_LEVELS[-1][0], H264_LEVELS[-1][1]
+
+
+def stream_bitrate_kbps(width, height):
+    """2500 kbps for 1280x720 (unchanged); bigger frames get more, on a gentler-than-linear curve."""
+    kbps = BASE_BITRATE_KBPS * ((width * height) / float(WIDTH * HEIGHT)) ** 0.75
+    return int(max(800, min(20000, round(kbps / 100.0) * 100)))
+
+
+def fit_filter(width, height, fit):
+    """The ffmpeg video filter that turns any input frame size into exactly width x height."""
+    if fit == "stretch":
+        return f"scale={width}:{height}"
+    return (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black")
+
+
 def screencap_path():
     """The bundled ScreenCaptureKit helper (Contents/Resources/b2o-screencap), or None.
 
@@ -139,7 +266,8 @@ DOCKER_SCREEN_MESSAGE = ("Docker and headless Linux capture webpages only. App W
 
 def screencap_command(helper, spec, fps):
     kind = source_type(spec)
-    common = ["--fps", str(fps), "--width", str(WIDTH), "--height", str(HEIGHT),
+    width, height = stream_size(spec)
+    common = ["--fps", str(fps), "--width", str(width), "--height", str(height),
               "--quality", SCREEN_JPEG_QUALITY, "--exit-on-stdin-eof"]
     if kind == "display":
         return [helper, "--capture-display", str(int(spec.get("display_id") or 0))] + common
@@ -414,7 +542,7 @@ class CameraRuntime:
                 self.url_error = str(error)
         self.encoder = ""
         self.h264_bytes = 0
-        self.fps = FPS if self.source_type == "webpage" else screen_fps(spec)
+        self.apply_spec(spec)
         self.serial = spec["id"].split("-")[0]
         self.endpoint = f"urn:uuid:{spec['id']}"
         self.state = "stopped"
@@ -443,9 +571,39 @@ class CameraRuntime:
         self.rtsp = None
         self.frames = 0
         self._next_frame = 0.0
-        # Webpage frames are always WIDTH x HEIGHT (fixed Chrome viewport), so ffmpeg needs no scaler.
-        # Screen sources are letterboxed by the helper to fit, so they always get scale + pad.
-        self._needs_scale = self.source_type != "webpage"
+        # Window-follow state for visible Chrome windows (see _poll_window).
+        self._window_id = None
+        self._window_delta = (0, 0)
+        self._window_seen = None
+        self._window_candidate = None
+        self._viewport = (self.width, self.height)
+
+    def apply_spec(self, spec):
+        """(Re)read the stream settings from the camera's saved entry. Called before a (re)start only."""
+        self.spec = spec
+        self.source_type = source_type(spec)
+        self.width, self.height = stream_size(spec)
+        self.fps = stream_fps(spec)
+        self.fit = stream_fit(spec)
+        self.bitrate_kbps = stream_bitrate_kbps(self.width, self.height)
+        self.level_name, self.level_idc = h264_level(self.width, self.height, self.fps)
+        self.resolution_text = f"{self.width}x{self.height} @ {self.fps} fps"
+        self.latest_jpeg = b""  # a frame of the old size must never reach the new encoder
+        self.overlays = overlays.OverlayCompositor.from_spec(spec, log=self.log)   # an edited overlay set applies on restart
+        self._viewport = (self.width, self.height)
+        self.name = spec.get("name", getattr(self, "name", ""))
+        if self.source_type == "webpage":
+            try:
+                self.url = validate_page_url(spec.get("url", ""))
+                self.url_error = ""
+            except ValueError as error:
+                self.url, self.url_error = spec.get("url", ""), str(error)
+        # A headless / Docker webpage has one fixed Chrome viewport (width x height), so its frames already match
+        # the stream and ffmpeg needs no scaler. A visible Chrome window can be dragged to any size (the viewport
+        # follows it), and window / display sources arrive in whatever size the source has: both always scale.
+        headed = self.source_type == "webpage" and not (spec.get("headless") or chrome_forced_headless())
+        self._follows_window = headed
+        self._needs_scale = self.source_type != "webpage" or headed
 
     def start(self, discovery, advertised_ip, owns_alias, iface):
         if self._thread and self._thread.is_alive():
@@ -515,6 +673,7 @@ class CameraRuntime:
                 self.log(error)
             self.rtsp = rtsp_server.RtspServer(self.rtsp_port, self.advertised_ip, self.log)
             self.rtsp.fps = self.fps
+            self.rtsp.level_idc = self.level_idc
             self.rtsp.start()
             self.onvif = onvif_server.OnvifServer(self, self.log)
             self.onvif.start()
@@ -569,7 +728,7 @@ class CameraRuntime:
                 self.state = "stopped"
                 self.detail = "Stopped"
 
-    def _cdp_call(self, method, params, timeout=2):
+    def _cdp_call(self, method, params=None, timeout=2):
         return self._cdp_wait(self._cdp.send(method, params), timeout)
 
     def _cdp_wait(self, request_ids, timeout):
@@ -619,17 +778,92 @@ class CameraRuntime:
         if self.spec.get("view_only") and not self.spec.get("headless"):
             self._cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": SHIELD})
             self._cdp.send("Runtime.evaluate", {"expression": SHIELD})
-        # A fixed viewport keeps every captured frame the same size.
-        # A size change in the encoder is what draws the green bars.
-        self._cdp_call(
-            "Emulation.setDeviceMetricsOverride",
-            {
-                "width": WIDTH,
-                "height": HEIGHT,
-                "deviceScaleFactor": 1,
-                "mobile": False,
-            },
-        )
+        # The page is laid out at the camera's configured width x height (an emulated viewport), so a visible window
+        # that is bigger or smaller than that never shows through as grey and never changes the page's layout size
+        # on its own. A visible window is also sized so its viewport is exactly width x height, and is followed
+        # when the user drags it (see _poll_window); ffmpeg fits every frame into the stream size.
+        self._viewport = (self.width, self.height)
+        self._window_id = self._window_seen = self._window_candidate = None
+        if self._follows_window:
+            self._prepare_window()
+        self._apply_viewport(*self._viewport, wait=True)
+
+    # ---- visible Chrome window: exact viewport + follow the user's resizing ----
+    def _apply_viewport(self, width, height, wait=False):
+        params = {"width": int(width), "height": int(height), "deviceScaleFactor": 1, "mobile": False}
+        if wait:
+            self._cdp_call("Emulation.setDeviceMetricsOverride", params)
+        else:
+            self._cdp.send("Emulation.setDeviceMetricsOverride", params)
+
+    def _prepare_window(self):
+        """Measure the window chrome (title bar, borders) and size the window so its viewport is width x height."""
+        try:
+            reply = self._cdp_call("Runtime.evaluate", {
+                "expression": "[window.outerWidth - window.innerWidth, window.outerHeight - window.innerHeight]",
+                "returnByValue": True}) or {}
+            delta = ((reply.get("result") or {}).get("result") or {}).get("value") or [0, 0]
+            dx, dy = max(0, int(delta[0])), max(0, int(delta[1]))
+            reply = self._cdp_call("Browser.getWindowForTarget") or {}
+            window_id = (reply.get("result") or {}).get("windowId")
+            if window_id is None:
+                self._follows_window = False
+                return
+            self._window_id = window_id
+            self._window_delta = (dx, dy)
+            self._cdp_call("Browser.setWindowBounds", {
+                "windowId": window_id,
+                "bounds": {"windowState": "normal", "width": self.width + dx, "height": self.height + dy}})
+            self._stop.wait(0.3)
+            reply = self._cdp_call("Browser.getWindowForTarget") or {}
+            bounds = (reply.get("result") or {}).get("bounds") or {}
+            if bounds.get("width") and bounds.get("height"):
+                self._window_seen = (int(bounds["width"]), int(bounds["height"]))
+        except Exception as error:  # e.g. an older Chrome without the Browser domain: keep the fixed viewport
+            self._follows_window = False
+            self.log(f"{self.name}: window resizing will not be followed ({error}).")
+
+    def _check_viewport(self, size):
+        """Chrome can drop the emulated viewport while a window is being resized. Frames that keep coming back at
+        another size than the viewport we asked for mean it did: ask again (it is harmless when it already holds)."""
+        if size is None or size == self._viewport:
+            self._viewport_misses = 0
+            return
+        self._viewport_misses = getattr(self, "_viewport_misses", 0) + 1
+        if self._viewport_misses >= 3:
+            self._viewport_misses = 0
+            self._apply_viewport(*self._viewport)
+
+    def _window_poll_request(self):
+        return self._cdp.send("Browser.getWindowForTarget")
+
+    def _handle_window_bounds(self, message):
+        """The user dragged the window: lay the page out at the window's new size (never below 320x240) so
+        no grey strip appears, and let ffmpeg fit that picture into the fixed stream size. A new size is only
+        adopted once two polls agree, so a drag in progress does not thrash the page layout."""
+        bounds = ((message or {}).get("result") or {}).get("bounds") or {}
+        try:
+            size = (int(bounds["width"]), int(bounds["height"]))
+        except (KeyError, TypeError, ValueError):
+            return
+        if self._window_seen is None:
+            self._window_seen = size
+            return
+        if size == self._window_seen:
+            self._window_candidate = None
+            return
+        if size != self._window_candidate:
+            self._window_candidate = size
+            return
+        self._window_seen, self._window_candidate = size, None
+        dx, dy = self._window_delta
+        viewport = (max(MIN_WIDTH, min(8192, even_dimension(size[0] - dx))),
+                    max(MIN_HEIGHT, min(8192, even_dimension(size[1] - dy))))
+        if viewport != self._viewport:
+            self._viewport = viewport
+            self._apply_viewport(*viewport)
+            self.log(f"{self.name}: window resized; showing it at {viewport[0]}x{viewport[1]} inside the "
+                     f"{self.width}x{self.height} stream.")
 
     # ---- Mac window / display sources (ScreenCaptureKit helper) ----
     def _start_screen_capture(self, binary, helper):
@@ -661,7 +895,8 @@ class CameraRuntime:
         use_dda = (self.source_type == "display" and not _DDAGRAB_BROKEN.is_set()
                    and platform_win.has_ddagrab(binary))
         self._using_ddagrab = use_dda
-        return platform_win.capture_command(binary, self.spec, self.fps, WIDTH, HEIGHT, use_ddagrab=use_dda)
+        return platform_win.capture_command(binary, self.spec, self.fps, self.width, self.height,
+                                            use_ddagrab=use_dda, fit=self.fit)
 
     def _read_mjpeg_frames(self, process):
         """Windows: ffmpeg writes back-to-back JPEGs (image2pipe); keep the newest complete one."""
@@ -788,6 +1023,8 @@ class CameraRuntime:
         # falls permanently out of sync; meanwhile the last good frame keeps the stream at a steady rate.
         pending = set()
         pending_since = 0.0
+        window_request = None
+        window_asked = 0.0
         while not self._stop.is_set():
             if self._chrome and self._chrome.poll() is not None:
                 raise RuntimeError("Chrome quit.")
@@ -805,13 +1042,31 @@ class CameraRuntime:
                 pending_since = now
                 while len(pending) > 4:
                     pending.discard(min(pending))
-            message = self._cdp_wait(pending, self._screenshot_timeout(period))
+            if getattr(self, "_follows_window", False) and window_request is None and now - window_asked >= WINDOW_POLL_SECONDS:
+                window_request, window_asked = self._window_poll_request(), now
+            message = None
+            deadline = time.monotonic() + self._screenshot_timeout(period)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                reply = self._cdp_wait(pending | ({window_request} if window_request is not None else set()), remaining)
+                if reply is None:
+                    break
+                if window_request is not None and reply.get("id") == window_request:
+                    window_request = None
+                    self._handle_window_bounds(reply)
+                    continue
+                message = reply
+                break
             if message:
                 pending.clear()
             raw = ((message or {}).get("result") or {}).get("data")
             if raw:
                 self.latest_jpeg = base64.b64decode(raw)
-                if not self._needs_scale and jpeg_size(self.latest_jpeg) not in (None, (WIDTH, HEIGHT)):
+                if getattr(self, "_follows_window", False):
+                    self._check_viewport(jpeg_size(self.latest_jpeg))
+                if not self._needs_scale and jpeg_size(self.latest_jpeg) not in (None, (self.width, self.height)):
                     # Unexpected frame size: restart the encoder with the scaler so the stream never changes size.
                     self._needs_scale = True
                     self.latest_jpeg = b""
@@ -887,6 +1142,12 @@ class CameraRuntime:
             "error",
             "-fflags",
             "nobuffer",
+            # Frames are self-describing JPEGs: probing 5 s of them first only delayed the first video by ~5 s and made
+            # ffmpeg split frames wrongly when a frame's size changed (a dragged window), logging "No JPEG data".
+            "-probesize",
+            "65536",
+            "-analyzeduration",
+            "0",
             "-f",
             "image2pipe",
             "-c:v",
@@ -899,16 +1160,15 @@ class CameraRuntime:
         ]
         filters = []
         if self._needs_scale:
-            filters.append(
-                f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
-                f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black"
-            )
+            filters.append(fit_filter(self.width, self.height, self.fit))
         if linux_hw and self.encoder == "h264_vaapi":
             filters.append("format=nv12,hwupload")
         if filters:
             command += ["-vf", ",".join(filters)]
+        bitrate = f"{self.bitrate_kbps}k"
+        bufsize = f"{max(1, int(round(self.bitrate_kbps * 0.4)))}k"
         if linux_hw:
-            command += linux_encoder_args(self.encoder, self.fps)
+            command += linux_encoder_args(self.encoder, self.fps, bitrate)
         elif self.encoder == "h264_videotoolbox":
             command += [
                 "-c:v",
@@ -920,19 +1180,19 @@ class CameraRuntime:
                 "-profile:v",
                 "baseline",
                 "-level",
-                "3.1",
+                self.level_name,
                 "-g",
                 str(self.fps),
                 "-b:v",
-                "2500k",
+                bitrate,
                 "-maxrate",
-                "2500k",
+                bitrate,
             ]
         elif self.encoder in ("h264_nvenc", "h264_qsv", "h264_amf"):
             import platform_win
-            command += platform_win.encoder_args(self.encoder, self.fps)
+            command += platform_win.encoder_args(self.encoder, self.fps, bitrate, self.level_name)
         elif self.encoder == "libopenh264":
-            command += platform_compat.openh264_args(self.fps)
+            command += platform_compat.openh264_args(self.fps, bitrate)
         else:
             command += [
                 "-c:v",
@@ -946,7 +1206,7 @@ class CameraRuntime:
                 "-profile:v",
                 "baseline",
                 "-level",
-                "3.1",
+                self.level_name,
                 "-g",
                 str(self.fps),
                 "-keyint_min",
@@ -954,11 +1214,11 @@ class CameraRuntime:
                 "-sc_threshold",
                 "0",
                 "-b:v",
-                "2500k",
+                bitrate,
                 "-maxrate",
-                "2500k",
+                bitrate,
                 "-bufsize",
-                "1000k",
+                bufsize,
                 "-x264-params",
                 "repeat-headers=1:annexb=1:sliced-threads=0:slices=1",
             ]
@@ -996,7 +1256,7 @@ class CameraRuntime:
             "--password-store=basic",
             "--use-mock-keychain",
             "--force-device-scale-factor=1",
-            f"--window-size={WIDTH},{HEIGHT}",
+            f"--window-size={self.width},{self.height}",
             f"--window-position={60 + slot * 36},{60 + slot * 36}",
             "--new-window",
         ]

@@ -16,6 +16,7 @@ class FakeRuntime:
         self.device_xaddr = f"http://{ip}:{self.onvif_port}/onvif/device_service"
         self.rtsp_url = f"rtsp://{ip}:{self.rtsp_port}/live"
         self.state = "running"; self.latest_jpeg = b"\xff\xd8fakejpeg\xff\xd9"; self.frames = 1
+    def apply_spec(self, spec): self.spec = spec
     def stop(self, discovery, release_alias=True):
         self.state = "stopped"; self.latest_jpeg = b""
         if not release_alias: self.owns_alias = False  # mirrors camera.CameraRuntime.stop

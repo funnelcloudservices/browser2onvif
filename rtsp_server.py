@@ -166,6 +166,7 @@ class RtspServer:
         self.timestamp = 0
         self.ssrc = random.randint(1, 0xFFFFFFFF)
         self.fps = 8
+        self.level_idc = 31   # H.264 level_idc of the stream (31 = level 3.1, enough for 1280x720); set per camera
         self.feed_lock = threading.Lock()
         self.gop = []
         self.sps = []
@@ -437,7 +438,7 @@ class RtspServer:
             "t=0 0\r\n"
             "m=video 0 RTP/AVP 96\r\n"
             "a=rtpmap:96 H264/90000\r\n"
-            "a=fmtp:96 packetization-mode=1;profile-level-id=42e01f\r\n"
+            f"a=fmtp:96 packetization-mode=1;profile-level-id=42e0{int(self.level_idc) & 0xFF:02x}\r\n"
             "a=control:track1\r\n"
             "a=sendonly\r\n"
         )

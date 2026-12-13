@@ -24,10 +24,16 @@ ACTION_RE = re.compile(r"[A-Za-z][A-Za-z0-9]{0,63}")
 
 _REQUEST_LOG = {}
 _CURRENT_FPS = contextvars.ContextVar("onvif_fps", default=FPS)
+_CURRENT_SIZE = contextvars.ContextVar("onvif_size", default=(WIDTH, HEIGHT))
 
 
 def _fps():
     return _CURRENT_FPS.get()
+
+
+def _size():
+    """(width, height) of the camera answering this request (1280x720 unless the camera is configured otherwise)."""
+    return _CURRENT_SIZE.get()
 
 
 def _remember(key, window=300):
@@ -152,6 +158,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             _CURRENT_FPS.set(int(getattr(self.server.camera, "fps", FPS) or FPS))
+            _CURRENT_SIZE.set((int(getattr(self.server.camera, "width", WIDTH) or WIDTH),
+                               int(getattr(self.server.camera, "height", HEIGHT) or HEIGHT)))
             payload = _respond(action, self.server.camera)
         except Exception as error:
             self.server.log(f"ONVIF {client} {action} failed: {error}")
@@ -498,7 +506,7 @@ def _video_sources():
     return f"""<trt:GetVideoSourcesResponse>
       <trt:VideoSources token="src_1">
         <tt:Framerate>{_fps()}</tt:Framerate>
-        <tt:Resolution><tt:Width>{WIDTH}</tt:Width><tt:Height>{HEIGHT}</tt:Height></tt:Resolution>
+        <tt:Resolution><tt:Width>{_size()[0]}</tt:Width><tt:Height>{_size()[1]}</tt:Height></tt:Resolution>
       </trt:VideoSources>
     </trt:GetVideoSourcesResponse>"""
 
@@ -516,9 +524,9 @@ def _encoder_options():
       <trt:Options>
         <tt:QualityRange><tt:Min>1</tt:Min><tt:Max>5</tt:Max></tt:QualityRange>
         <tt:H264>
-          <tt:ResolutionsAvailable><tt:Width>{WIDTH}</tt:Width><tt:Height>{HEIGHT}</tt:Height></tt:ResolutionsAvailable>
+          <tt:ResolutionsAvailable><tt:Width>{_size()[0]}</tt:Width><tt:Height>{_size()[1]}</tt:Height></tt:ResolutionsAvailable>
           <tt:GovLengthRange><tt:Min>1</tt:Min><tt:Max>60</tt:Max></tt:GovLengthRange>
-          <tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>15</tt:Max></tt:FrameRateRange>
+          <tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>30</tt:Max></tt:FrameRateRange>
           <tt:EncodingIntervalRange><tt:Min>1</tt:Min><tt:Max>1</tt:Max></tt:EncodingIntervalRange>
           <tt:H264ProfilesSupported>Baseline</tt:H264ProfilesSupported>
         </tt:H264>
@@ -531,7 +539,7 @@ def _source_config():
           <tt:Name>Webpage</tt:Name>
           <tt:UseCount>1</tt:UseCount>
           <tt:SourceToken>src_1</tt:SourceToken>
-          <tt:Bounds x="0" y="0" width="{WIDTH}" height="{HEIGHT}"/>
+          <tt:Bounds x="0" y="0" width="{_size()[0]}" height="{_size()[1]}"/>
         </tt:VideoSourceConfiguration>"""
 
 
@@ -540,7 +548,7 @@ def _encoder_config():
           <tt:Name>H264</tt:Name>
           <tt:UseCount>1</tt:UseCount>
           <tt:Encoding>H264</tt:Encoding>
-          <tt:Resolution><tt:Width>{WIDTH}</tt:Width><tt:Height>{HEIGHT}</tt:Height></tt:Resolution>
+          <tt:Resolution><tt:Width>{_size()[0]}</tt:Width><tt:Height>{_size()[1]}</tt:Height></tt:Resolution>
           <tt:Quality>4</tt:Quality>
           <tt:RateControl>
             <tt:FrameRateLimit>{_fps()}</tt:FrameRateLimit>
