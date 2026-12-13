@@ -23,9 +23,10 @@ Read this before running it on a network you do not fully trust.
 
 **On your local network (LAN) - unauthenticated by default**
 - Every camera publishes an ONVIF service, an RTSP stream and a JPEG snapshot URL
-  on the Mac's LAN address (or a dedicated alias address). **These have no
-  username or password by default**, because UniFi Protect and most NVRs adopt
-  ONVIF cameras without one. Anyone on the same network segment can view
+  on the computer's LAN address (or a dedicated alias address). **These are open
+  by default**: the ONVIF login defaults to `admin` / `admin` and is not enforced
+  until you turn on **Require ONVIF authentication**, so NVRs that were adopted
+  without a login keep working. Anyone on the same network segment can view
   whatever the page or window shows.
 - Do not point a camera at a page that shows private information (email,
   banking, a logged-in admin console) unless the network is trusted and
@@ -33,13 +34,19 @@ Read this before running it on a network you do not fully trust.
 - WS-Discovery (UDP 3702) only answers private/link-local sources and is
   rate-limited per source. ONVIF and RTSP cap request sizes, concurrent
   connections and idle time.
-- Optional ONVIF/RTSP authentication is not implemented yet. Until then, use
-  VLANs or firewall rules to limit who can reach the camera addresses.
+- ONVIF authentication is optional: set your own password in **Settings ->
+  ONVIF Camera Credentials** and turn on **Require ONVIF authentication** to
+  refuse ONVIF and snapshot requests without valid credentials. A few pre-login
+  calls the ONVIF spec leaves open (such as GetSystemDateAndTime) still answer.
+  The RTSP `/live` stream has no password; use VLANs or firewall rules to limit
+  who can reach the camera addresses.
 
 **Secrets and data**
-- UniFi passwords and API keys are stored only in the macOS Keychain (service
-  `Browser2ONVIF`) and are passed to the `security` tool on stdin, never on a
-  command line. `cameras.json` holds no secrets and is written atomically with
+- UniFi, Blue Iris and custom ONVIF passwords and API keys are stored only in the
+  macOS Keychain (service `Browser2ONVIF`, passed to the `security` tool on
+  stdin, never on a command line), in Windows Credential Manager
+  (`Browser2ONVIF:<account>`), or on Docker / Linux in `secrets.json` inside the
+  data volume (folder 0700, file 0600, not encrypted at rest). `cameras.json` holds no secrets and is written atomically with
   mode 0600. A damaged `cameras.json` is kept as `cameras.json.corrupt.<time>`.
 - The UniFi console is only contacted over `https://`, redirects are refused, and its
   self-signed certificate is pinned on first use
