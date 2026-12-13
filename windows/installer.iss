@@ -84,6 +84,8 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""B
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Browser2ONVIF ONVIF discovery"" dir=in action=allow protocol=UDP localport=3702 enable=yes profile=private,domain"; Flags: runhidden; Tasks: firewall
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Browser2ONVIF ONVIF and RTSP"" dir=in action=allow protocol=TCP localport=8100-8199,8600-8699 enable=yes profile=private,domain"; Flags: runhidden; Tasks: firewall
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+; Hands-free update (the app passes /SILENT ... /RELAUNCH=1): start the new version again, as the signed-in user.
+Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: ShouldRelaunch
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM {#AppExe} /T /F"; Flags: runhidden; RunOnceId: "B2OKill"
@@ -94,3 +96,37 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 [UninstallDelete]
 ; Settings, Chrome profiles and logs in %LOCALAPPDATA%\Browser2ONVIF are kept so a reinstall keeps the cameras.
 Type: filesandordirs; Name: "{app}"
+
+[Code]
+// ---- hands-free updates --------------------------------------------------------------------------------------------
+// The running app starts this Setup with: /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RELAUNCH=1 /WAITPID=<pid>
+// and then shuts itself down (cameras stopped cleanly). Setup waits for that process to exit before touching any files.
+function OpenProcess(dwDesiredAccess: Cardinal; bInheritHandle: Integer; dwProcessId: Cardinal): Cardinal;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(hHandle: Cardinal; dwMilliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(hObject: Cardinal): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function InitializeSetup: Boolean;
+var
+  WaitPid: Integer;
+  Proc: Cardinal;
+begin
+  WaitPid := StrToIntDef(ExpandConstant('{param:WAITPID|0}'), 0);
+  if WaitPid > 0 then
+  begin
+    Proc := OpenProcess($00100000, 0, WaitPid);   // SYNCHRONIZE
+    if Proc <> 0 then
+    begin
+      WaitForSingleObject(Proc, 30000);            // at most 30 s; CloseApplications handles anything left
+      CloseHandle(Proc);
+    end;
+  end;
+  Result := True;
+end;
+
+function ShouldRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;

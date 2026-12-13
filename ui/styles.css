@@ -672,3 +672,8 @@ input::placeholder { color: var(--text-3); }
 .ov-img-row { display: flex; gap: 6px; align-items: center; }
 .ov-img-row .select { flex: 1; min-width: 0; }
 .ov-img-thumb { width: 44px; height: 30px; object-fit: contain; border-radius: 4px; background: repeating-conic-gradient(var(--surface-3) 0% 25%, var(--border-strong) 0% 50%) 50% / 10px 10px; flex: none; }
+
+.update-docker { margin-bottom: 10px; }
+.docker-command { display: flex; align-items: center; gap: 8px; margin: 6px 0; flex-wrap: wrap; }
+.docker-command-label { min-width: 110px; font-weight: 600; }
+.docker-command code { flex: 1; min-width: 200px; padding: 4px 8px; border-radius: 6px; user-select: all; overflow-wrap: anywhere; }

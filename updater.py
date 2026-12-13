@@ -760,3 +760,219 @@ def should_auto_check(settings, now=None, interval_seconds=CHECK_INTERVAL_SECOND
     if last <= 0 or last > now + 60:   # never checked, or a clock that jumped: check again
         return True
     return now - last >= interval_seconds
+
+
+# ---------------------------------------------------------------- hands-free self-update (macOS .app swap, Windows silent Setup)
+# Drafted on Matt's aiserver (qwen2.5-coder:14b), reviewed and corrected here.
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+APP_BUNDLE_NAME = "Browser2ONVIF.app"
+DOCKER_IMAGE = "ghcr.io/funnelcloudservices/browser2onvif"
+
+
+def find_app_bundle(start=None):
+    """The enclosing '<name>.app' (with Contents/Info.plist) of 'start' (default: this file), else None."""
+    path = os.path.realpath(start or __file__)
+    while True:
+        if path.endswith(".app") and os.path.isfile(os.path.join(path, "Contents", "Info.plist")):
+            return path
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+
+
+def self_update_plan(bundle=None, platform=None, find=find_app_bundle):
+    """{'mode': 'auto'|'manual', 'target': app path|None, 'reason': str}. 'auto' = this build can replace itself."""
+    platform = platform or sys.platform
+    if platform == "win32":
+        if getattr(sys, "frozen", False):
+            return {"mode": "auto", "target": None, "reason": ""}
+        return {"mode": "manual", "target": None, "reason": "This is not the installed Windows app."}
+    if platform != "darwin":
+        return {"mode": "manual", "target": None,
+                "reason": "Automatic updates are only available in the macOS and Windows apps."}
+    bundle = bundle or find()
+    if not bundle:
+        return {"mode": "manual", "target": None,
+                "reason": "Browser2ONVIF is not running from an installed .app (development copy)."}
+    real = os.path.realpath(bundle)
+    if real.startswith("/Volumes/") or bundle.startswith("/Volumes/"):
+        return {"mode": "manual", "target": None,
+                "reason": "Browser2ONVIF is running from a disk image. Drag it to Applications first."}
+    if os.path.islink(bundle) or not os.path.isdir(real):
+        return {"mode": "manual", "target": None, "reason": "The app bundle location could not be trusted."}
+    parent = os.path.dirname(real)
+    if not os.access(parent, os.W_OK | os.X_OK):
+        return {"mode": "manual", "target": None,
+                "reason": "This account cannot write to " + parent + ", so the app cannot replace itself."}
+    return {"mode": "auto", "target": real, "reason": ""}
+
+
+def stage_verified_file(src_path, expected_sha256, dest_dir, name):
+    """Copy src into dest_dir/name while hashing; delete it and raise unless it matches the published SHA-256.
+    A missing checksum is refused outright: nothing unverified is ever staged for installation."""
+    expected = normalize_sha256(expected_sha256) if expected_sha256 else None
+    if not expected:
+        raise UpdateError("There is no valid SHA-256 checksum for this update, so it will not be installed automatically.")
+    if not name or name != os.path.basename(name) or name in (".", ".."):
+        raise UpdateError("Invalid staging file name.")
+    dest = os.path.join(dest_dir, name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    digest = hashlib.sha256()
+    try:
+        with open(src_path, "rb") as src, os.fdopen(os.open(dest, flags, 0o600), "wb") as out:
+            for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        if os.path.lexists(dest):
+            os.unlink(dest)
+        raise
+    if digest.hexdigest() != expected:
+        os.unlink(dest)
+        raise VerificationError("The update file changed or does not match its SHA-256 checksum, so it was not installed.")
+    return dest
+
+
+# POSIX sh. Args: $1 DMG  $2 TARGET_APP  $3 BACKUP_APP  $4 MNT (empty dir)  $5 PIDS (space separated)  $6 STATUS_FILE.
+# stdout/stderr are the update-helper log. Paths are only ever expanded quoted; nothing is eval'd.
+HELPER_SCRIPT = r"""#!/bin/sh
+DMG="$1"
+TARGET_APP="$2"
+BACKUP_APP="$3"
+MNT="$4"
+PIDS="$5"
+STATUS_FILE="$6"
+NEW_APP="$MNT/Browser2ONVIF.app"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
+status() { echo "$1" > "$STATUS_FILE.tmp" && mv -f "$STATUS_FILE.tmp" "$STATUS_FILE"; }
+detach() {
+    /usr/bin/hdiutil detach "$MNT" -quiet >/dev/null 2>&1 || /usr/bin/hdiutil detach "$MNT" -force -quiet >/dev/null 2>&1
+    rmdir "$MNT" 2>/dev/null
+}
+fail_preflight() { log "preflight failed: $1"; detach; status "failed: $1"; exit 1; }
+
+log "update helper started: target=$TARGET_APP"
+/usr/bin/hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$DMG" >/dev/null 2>&1 \
+    || { log "preflight failed: could not mount the update disk image"; status "failed: could not mount the update disk image"; exit 1; }
+[ -f "$NEW_APP/Contents/Info.plist" ] || fail_preflight "the update disk image does not contain Browser2ONVIF.app"
+NEW_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$NEW_APP/Contents/Info.plist" 2>/dev/null)
+OLD_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$TARGET_APP/Contents/Info.plist" 2>/dev/null)
+if [ -n "$NEW_ID" ] && [ -n "$OLD_ID" ] && [ "$NEW_ID" != "$OLD_ID" ]; then
+    fail_preflight "the update is for a different app ($NEW_ID)"
+fi
+log "preflight ok"
+status "ready"
+
+alive() {
+    for p in $PIDS; do
+        kill -0 "$p" 2>/dev/null && return 0
+    done
+    return 1
+}
+i=0
+while alive && [ "$i" -lt 25 ]; do sleep 1; i=$((i + 1)); done
+if alive; then
+    log "app still running after 25s; asking it to quit"
+    for p in $PIDS; do kill -TERM "$p" 2>/dev/null; done
+    i=0
+    while alive && [ "$i" -lt 5 ]; do sleep 1; i=$((i + 1)); done
+    if alive; then
+        log "app did not quit; update aborted, nothing was changed"
+        detach
+        rm -f "$DMG"
+        exit 1
+    fi
+fi
+
+log "swapping app bundle"
+rm -rf "$BACKUP_APP"
+if mv "$TARGET_APP" "$BACKUP_APP" \
+    && /usr/bin/ditto "$NEW_APP" "$TARGET_APP" \
+    && [ -f "$TARGET_APP/Contents/Info.plist" ]; then
+    /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1
+    rm -rf "$BACKUP_APP"
+    detach
+    rm -f "$DMG"
+    log "update installed; relaunching"
+    /usr/bin/open "$TARGET_APP"
+    exit 0
+fi
+log "install failed; restoring the previous version"
+rm -rf "$TARGET_APP"
+[ -e "$BACKUP_APP" ] && mv "$BACKUP_APP" "$TARGET_APP"
+detach
+rm -f "$DMG"
+/usr/bin/open "$TARGET_APP"
+exit 1
+"""
+
+
+def launch_self_update(dmg_path, target_app, pids, work_dir, log_path, popen=None):
+    """Write the helper into the private work_dir and start it fully detached (argv only, never a shell string)."""
+    popen = popen or subprocess.Popen
+    script = os.path.join(work_dir, "apply-update.sh")
+    fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o700)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(HELPER_SCRIPT)
+    mnt = os.path.join(work_dir, "mnt")
+    os.makedirs(mnt, mode=0o700, exist_ok=True)
+    backup = os.path.join(os.path.dirname(target_app), "." + os.path.basename(target_app) + ".update-old")
+    status = os.path.join(work_dir, "status")
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(log_fd, "ab", buffering=0) as logfile:
+        proc = popen(
+            ["/bin/sh", script, dmg_path, target_app, backup, mnt, " ".join(str(int(p)) for p in pids), status],
+            stdin=subprocess.DEVNULL, stdout=logfile, stderr=subprocess.STDOUT,
+            start_new_session=True, close_fds=True)
+    return {"status_file": status, "pid": getattr(proc, "pid", 0), "script": script}
+
+
+def read_helper_status(status_file, timeout=60, poll=0.25, sleep=time.sleep, clock=time.monotonic):
+    """Wait for the helper's preflight verdict: 'ready' or 'failed: <reason>'."""
+    deadline = clock() + timeout
+    while True:
+        if os.path.isfile(status_file):
+            with open(status_file, "r", encoding="utf-8") as handle:
+                text = handle.read().strip()
+            if text:
+                return text
+        if clock() >= deadline:
+            return "failed: the installer helper did not respond"
+        sleep(poll)
+
+
+def windows_install_args(waitpid, log_path):
+    """Silent Inno Setup run: waits for this app to exit, then relaunches it (see windows/installer.iss)."""
+    return ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=1",
+            "/WAITPID=%d" % int(waitpid), "/LOG=" + str(log_path)]
+
+
+def launch_windows_installer(setup_path, waitpid, log_path, shell_execute=None):
+    """Start the verified Setup.exe elevated (one UAC prompt). Raises UpdateError if Windows refuses."""
+    params = subprocess.list2cmdline(windows_install_args(waitpid, log_path))
+    if shell_execute is None:
+        import ctypes
+        shell_execute = ctypes.windll.shell32.ShellExecuteW
+    result = shell_execute(None, "runas", str(setup_path), params, None, 1)
+    if int(result or 0) <= 32:
+        raise UpdateError("Windows did not start the installer. The administrator prompt may have been declined, "
+                          "so nothing was changed.")
+    return True
+
+
+def docker_update_info(version):
+    """Copyable host commands for the Docker image (a container cannot replace its own image)."""
+    tag = re.sub(r"[^A-Za-z0-9._-]", "", str(version or "").lstrip("vV")).lstrip(".-") or "latest"
+    image = DOCKER_IMAGE + ":" + tag
+    return {"image": image, "commands": [
+        {"label": "Docker Compose", "command": "docker compose pull && docker compose up -d"},
+        {"label": "Docker run", "command": "docker pull " + image},
+        {"label": "Unraid", "command": "Docker tab \u2192 Check for Updates \u2192 Apply Update"},
+    ]}

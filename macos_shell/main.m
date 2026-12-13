@@ -179,6 +179,14 @@ static NSString *B2OSanitizedTheme(NSString *mode) {
             }
         }
     }
+    if ([trimmed isEqualToString:@"B2O_QUIT_FOR_UPDATE"]) {
+        // The engine verified an update and a detached helper is waiting for us: quit cleanly (stops cameras via
+        // applicationShouldTerminate -> /api/shutdown) so the helper can swap the app bundle and relaunch it.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp terminate:nil];
+        });
+        return;
+    }
     if (portValue == nil || tokenValue == nil) {
         if (trimmed.length > 0) {
             NSLog(@"ui_server: %@", trimmed);

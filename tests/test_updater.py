@@ -749,5 +749,262 @@ upd_css = css.split("/* ---------- Software updates ---------- */")[1]
 ok(not re.search(r":\s*#[0-9a-fA-F]{3,8}\b", upd_css), "update styles use theme variables only (work in dark and light)")
 ok(subprocess.run(["node", "--check", os.path.join(ROOT, "ui", "app.js")], capture_output=True).returncode == 0 if subprocess.run(["which", "node"], capture_output=True).returncode == 0 else True, "app.js passes node --check")
 
+
+# ================================================================ hands-free self-update (macOS .app swap / Windows silent Setup / Docker)
+section("self-update: .app bundle detection and plan")
+SU = tempfile.mkdtemp(prefix="b2o-su-")
+fake_app = os.path.join(SU, "Apps", "Browser2ONVIF.app")
+os.makedirs(os.path.join(fake_app, "Contents", "Resources"))
+plistlib.dump({"CFBundleIdentifier": "com.example.b2o"}, open(os.path.join(fake_app, "Contents", "Info.plist"), "wb"))
+open(os.path.join(fake_app, "Contents", "Resources", "updater.py"), "w").write("x")
+real_app = os.path.realpath(fake_app)
+ok(updater.find_app_bundle(os.path.join(fake_app, "Contents", "Resources", "updater.py")) == real_app, "find_app_bundle: walks up from Resources/updater.py to the .app")
+ok(updater.find_app_bundle(os.path.join(SU, "Apps")) is None, "find_app_bundle: a folder that is not inside an .app -> None")
+ok(updater.find_app_bundle(os.path.join(ROOT, "updater.py")) is None, "find_app_bundle: a dev checkout -> None")
+plan = updater.self_update_plan(bundle=fake_app, platform="darwin")
+ok(plan["mode"] == "auto" and plan["target"] == real_app, "plan: writable installed .app on macOS -> auto, target is the real path")
+plan = updater.self_update_plan(platform="darwin", find=lambda: None)
+ok(plan["mode"] == "manual" and plan["target"] is None and "development" in plan["reason"], "plan: dev checkout (no .app) -> manual with a clear reason")
+plan = updater.self_update_plan(bundle="/Volumes/Browser2ONVIF/Browser2ONVIF.app", platform="darwin")
+ok(plan["mode"] == "manual" and "disk image" in plan["reason"], "plan: running from a mounted disk image -> manual")
+ok(updater.self_update_plan(bundle=fake_app, platform="linux")["mode"] == "manual", "plan: Linux / Docker host never self-replaces")
+if os.geteuid() != 0:
+    ro = os.path.join(SU, "ro")
+    os.makedirs(os.path.join(ro, "Browser2ONVIF.app", "Contents"))
+    open(os.path.join(ro, "Browser2ONVIF.app", "Contents", "Info.plist"), "w").write("x")
+    os.chmod(ro, 0o500)
+    plan = updater.self_update_plan(bundle=os.path.join(ro, "Browser2ONVIF.app"), platform="darwin")
+    ok(plan["mode"] == "manual" and "cannot write" in plan["reason"], "plan: read-only /Applications (non-admin) -> manual, DMG fallback")
+    os.chmod(ro, 0o700)
+ok(updater.self_update_plan(platform="win32")["mode"] == "manual", "plan: Windows dev run (not a frozen exe) -> manual")
+setattr(sys, "frozen", True)
+ok(updater.self_update_plan(platform="win32")["mode"] == "auto", "plan: installed (frozen) Windows app -> auto")
+delattr(sys, "frozen")
+
+section("self-update: staging requires a matching SHA-256")
+payload = os.urandom(300000)
+psha = hashlib.sha256(payload).hexdigest()
+srcf = os.path.join(SU, "src.dmg")
+open(srcf, "wb").write(payload)
+stage = os.path.join(SU, "stage")
+os.makedirs(stage, mode=0o700)
+staged_path = updater.stage_verified_file(srcf, psha, stage, "update.dmg")
+ok(open(staged_path, "rb").read() == payload and oct(os.stat(staged_path).st_mode & 0o777) == "0o600", "stage: right checksum -> identical private copy")
+os.unlink(staged_path)
+raises(updater.VerificationError, updater.stage_verified_file, srcf, "0" * 64, stage, "update.dmg")
+ok(os.listdir(stage) == [], "stage: wrong checksum -> VerificationError and nothing left behind")
+raises(updater.UpdateError, updater.stage_verified_file, srcf, None, stage, "update.dmg")
+raises(updater.UpdateError, updater.stage_verified_file, srcf, "", stage, "update.dmg")
+raises(updater.UpdateError, updater.stage_verified_file, srcf, psha, stage, "../evil.dmg")
+ok(os.listdir(stage) == [], "stage: missing checksum / path traversal name refused (never installs unverified)")
+
+section("self-update: helper script and detached launch")
+HS = updater.HELPER_SCRIPT
+hs_file = os.path.join(SU, "helper.sh")
+open(hs_file, "w").write(HS)
+ok(subprocess.run(["/bin/sh", "-n", hs_file]).returncode == 0 and HS.startswith("#!/bin/sh"), "helper: valid POSIX sh syntax")
+ok("eval" not in HS and "$(" in HS and not re.search(r"\bsh -c\b", HS), "helper: no eval / sh -c")
+ok(all(w in HS for w in ("hdiutil attach", "-readonly", "-nobrowse", "ditto", "com.apple.quarantine", "hdiutil detach", "/usr/bin/open", "Contents/Info.plist")), "helper: mounts read-only, verifies Info.plist, ditto, strips quarantine, detaches, relaunches")
+ok(all(f'="$%d"' % n in HS for n in range(1, 7)) and not re.search(r"\$[2-6]", HS.replace('="$', "")), "helper: arguments 2-6 are only read into quoted variables")
+calls = []
+
+
+class FakeProc:
+    pid = 4242
+
+
+def fake_popen(argv, **kw):
+    calls.append((argv, kw))
+    return FakeProc()
+
+
+evil = "/tmp/a b;touch HACKED/Browser2ONVIF.app"
+wd = tempfile.mkdtemp(prefix="b2o-wd-")
+info = updater.launch_self_update("/tmp/x y.dmg", evil, [11, 22], wd, os.path.join(SU, "helper.log"), popen=fake_popen)
+argv, kw = calls[0]
+ok(isinstance(argv, list) and argv[0] == "/bin/sh" and argv[1] == info["script"] and argv[2:5] == ["/tmp/x y.dmg", evil, os.path.join("/tmp/a b;touch HACKED", ".Browser2ONVIF.app.update-old")]
+   and argv[5] == os.path.join(wd, "mnt") and argv[6] == "11 22" and argv[7] == info["status_file"], "launch: every path is one separate argv element (no shell interpolation)")
+ok(not kw.get("shell") and kw["start_new_session"] is True and kw["stdin"] == subprocess.DEVNULL and kw["stderr"] == subprocess.STDOUT, "launch: no shell=True, detached session, stdin closed, output to the log")
+ok(oct(os.stat(info["script"]).st_mode & 0o777) == "0o700" and info["pid"] == 4242, "launch: helper script is owner-only executable")
+ok(not os.path.exists("/tmp/a b;touch HACKED") and not os.path.exists("HACKED"), "launch: nothing was executed from a hostile path")
+sf = os.path.join(SU, "st")
+ok(updater.read_helper_status(sf, timeout=0.2, poll=0.05).startswith("failed:"), "helper status: timeout -> failed")
+open(sf, "w").write("ready\n")
+ok(updater.read_helper_status(sf, timeout=1) == "ready", "helper status: ready")
+
+section("self-update: simulated swap, rollback and preflight failure (stubbed hdiutil/ditto/open)")
+BIN = os.path.join(SU, "bin")
+os.makedirs(BIN)
+NEWAPP = os.path.join(SU, "NEWAPP")
+os.makedirs(os.path.join(NEWAPP, "Contents"))
+open(os.path.join(NEWAPP, "Contents", "Info.plist"), "w").write("new")
+open(os.path.join(NEWAPP, "new.txt"), "w").write("new")
+OPENLOG = os.path.join(SU, "open.log")
+
+
+def stub(name, body):
+    p = os.path.join(BIN, name)
+    open(p, "w").write("#!/bin/sh\n" + body + "\n")
+    os.chmod(p, 0o755)
+    return p
+
+
+def build_helper(ditto_ok=True, mount_ok=True):
+    stub("hdiutil", 'if [ "$1" = attach ]; then ' + ('mp=""; while [ $# -gt 0 ]; do [ "$1" = -mountpoint ] && mp="$2"; shift; done; cp -R "' + NEWAPP + '" "$mp/Browser2ONVIF.app"; exit 0' if mount_ok else "exit 1") + "; fi; exit 0")
+    stub("ditto", 'cp -R "$1" "$2"' if ditto_ok else "exit 1")
+    stub("open", 'echo "$@" >> "' + OPENLOG + '"')
+    stub("xattr", "exit 0")
+    stub("PlistBuddy", "echo com.example.b2o")
+    text = HS
+    for real, name in (("/usr/bin/hdiutil", "hdiutil"), ("/usr/bin/ditto", "ditto"), ("/usr/bin/open", "open"), ("/usr/bin/xattr", "xattr"), ("/usr/libexec/PlistBuddy", "PlistBuddy")):
+        text = text.replace(real, os.path.join(BIN, name))
+    p = os.path.join(SU, "helper-sim.sh")
+    open(p, "w").write(text)
+    return p
+
+
+def run_helper(**kw):
+    script = build_helper(**kw)
+    work = tempfile.mkdtemp(prefix="b2o-sim-")
+    target = os.path.join(work, "Browser2ONVIF.app")
+    os.makedirs(os.path.join(target, "Contents"))
+    open(os.path.join(target, "Contents", "Info.plist"), "w").write("old")
+    open(os.path.join(target, "old.txt"), "w").write("old")
+    backup = os.path.join(work, ".Browser2ONVIF.app.update-old")
+    mnt = os.path.join(work, "mnt")
+    os.makedirs(mnt)
+    dmg = os.path.join(work, "u.dmg")
+    open(dmg, "w").write("dmg")
+    status = os.path.join(work, "status")
+    if os.path.exists(OPENLOG):
+        os.unlink(OPENLOG)
+    rc = subprocess.run(["/bin/sh", script, dmg, target, backup, mnt, "", status], capture_output=True, text=True, timeout=60).returncode
+    st = open(status).read().strip() if os.path.exists(status) else ""
+    opened_with = open(OPENLOG).read().strip() if os.path.exists(OPENLOG) else ""
+    return dict(rc=rc, target=target, backup=backup, dmg=dmg, status=st, opened=opened_with, mnt=mnt)
+
+
+r1 = run_helper()
+ok(r1["rc"] == 0 and r1["status"] == "ready" and os.path.exists(os.path.join(r1["target"], "new.txt")) and not os.path.exists(os.path.join(r1["target"], "old.txt")), "swap: new app installed")
+ok(not os.path.exists(r1["backup"]) and not os.path.exists(r1["dmg"]) and r1["opened"] == r1["target"], "swap: backup and DMG removed, new app launched")
+r2 = run_helper(ditto_ok=False)
+ok(r2["rc"] != 0 and os.path.exists(os.path.join(r2["target"], "old.txt")) and not os.path.exists(os.path.join(r2["target"], "new.txt")), "rollback: copy failure restores the previous app")
+ok(not os.path.exists(r2["backup"]) and r2["opened"] == r2["target"], "rollback: backup consumed and the OLD app relaunched")
+r3 = run_helper(mount_ok=False)
+ok(r3["rc"] == 1 and r3["status"].startswith("failed") and os.path.exists(os.path.join(r3["target"], "old.txt")) and r3["opened"] == "", "preflight: unmountable DMG -> 'failed', app untouched and left running")
+
+section("self-update: Windows silent Setup and Docker commands")
+args = updater.windows_install_args(123, r"C:\Users\Me\App Data\up.log")
+ok(all(a in args for a in ("/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=1", "/WAITPID=123")) and args[-1].startswith("/LOG="), "windows: silent, no-restart, close-apps, relaunch and wait-for-pid switches")
+seen = []
+ok(updater.launch_windows_installer(r"C:\t\Setup.exe", 77, "C:\\l.log", shell_execute=lambda *a: seen.append(a) or 33) is True and seen[0][1] == "runas" and seen[0][2] == r"C:\t\Setup.exe" and "/WAITPID=77" in seen[0][3], "windows: ShellExecute 'runas' with the verified Setup path")
+raises(updater.UpdateError, updater.launch_windows_installer, "C:\\Setup.exe", 1, "l", shell_execute=lambda *a: 5)
+iss = open(os.path.join(ROOT, "windows", "installer.iss"), encoding="utf-8").read()
+ok("CloseApplications=yes" in iss and "{param:WAITPID|0}" in iss and "{param:RELAUNCH|0}" in iss and "Check: ShouldRelaunch" in iss and "runasoriginaluser" in iss and "skipifsilent" in iss and "[Code]" in iss, "installer.iss: waits for the app, relaunches after a silent update, interactive Launch checkbox intact")
+d = updater.docker_update_info("v2.0.0-alpha.6")
+cmds = [c["command"] for c in d["commands"]]
+ok(d["image"] == updater.DOCKER_IMAGE + ":2.0.0-alpha.6" and "docker compose pull && docker compose up -d" in cmds and ("docker pull " + d["image"]) in cmds and any("Apply Update" in c for c in cmds), "docker: copyable compose / pull / Unraid commands for the new tag")
+ok(re.fullmatch(r"[A-Za-z0-9._:/-]+", updater.docker_update_info("x; rm -rf /")["image"]), "docker: hostile version text is sanitised in the pull command")
+
+section("self-update: Controller install flow (macOS helper, Windows Setup, Docker, safety)")
+tmpdl = os.path.join(SU, "dl")
+os.makedirs(tmpdl)
+dl_file = os.path.join(tmpdl, "Browser2ONVIF-9.9.9-macOS.dmg")
+open(dl_file, "wb").write(payload)
+RESULT = {"status": "update_available", "latest_version": "9.9.9", "download_url": "https://x.example/a.dmg", "sha256": psha,
+          "feed_url": "https://api.github.com/x", "macos_compatible": True, "eligible": True}
+orig = {k: getattr(updater, k) for k in ("download_and_verify_update", "self_update_plan", "launch_self_update", "read_helper_status", "launch_windows_installer")}
+orig_win, orig_linux = ui_server.platform_compat.is_windows, ui_server.platform_compat.linux_runtime
+quits, launches = [], []
+ctl._request_app_quit = lambda: quits.append(1)
+
+
+def info_for(verified=True):
+    return lambda *a, **k: {"path": dl_file, "sha256": psha, "verified": verified, "size": len(payload)}
+
+
+def run_worker(plan, verified=True, helper_status="ready", windows=False, decline=False):
+    quits.clear(); launches.clear(); opened.clear()
+    updater.download_and_verify_update = info_for(verified)
+    updater.self_update_plan = lambda *a, **k: plan
+    updater.read_helper_status = lambda *a, **k: helper_status
+    def fake_helper(dmg, target, pids, work, log):
+        launches.append(("mac", dmg, target, pids))
+        ok(updater.hashlib.sha256(open(dmg, "rb").read()).hexdigest() == psha and os.path.dirname(dmg) == work, "worker: helper is given the re-verified private staged copy")
+        return {"status_file": os.path.join(work, "status"), "pid": 1}
+    updater.launch_self_update = fake_helper
+    def fake_win(setup, pid, log):
+        launches.append(("win", setup, pid))
+        if decline:
+            raise updater.UpdateError("Windows did not start the installer. The administrator prompt may have been declined, so nothing was changed.")
+        return True
+    updater.launch_windows_installer = fake_win
+    ui_server.platform_compat.is_windows = lambda: windows
+    ctl.update_download = {"state": "downloading"}
+    ctl._install_update_worker(dict(RESULT))
+    return dict(ctl.update_download)
+
+
+try:
+    st = run_worker({"mode": "auto", "target": real_app, "reason": ""})
+    ok(st["state"] == "restarting" and st["install"] if "install" in st else st["state"] == "restarting", "worker (macOS): verified -> helper launched -> 'restarting'")
+    ok(launches and launches[0][0] == "mac" and launches[0][2] == real_app and os.getpid() in launches[0][3] and quits == [1], "worker (macOS): helper targets the installed .app and the app quits itself")
+    st = run_worker({"mode": "auto", "target": real_app, "reason": ""}, helper_status="failed: could not mount the update disk image")
+    ok(st["state"] == "error" and "could not mount" in st["message"] and quits == [] and "Nothing was changed" in st["message"], "worker (macOS): preflight failure -> error, app keeps running")
+    st = run_worker({"mode": "auto", "target": real_app, "reason": ""}, verified=False)
+    ok(st["state"] == "done" and launches == [] and quits == [] and opened and "not installed automatically" in st["message"], "worker: no published SHA-256 -> never auto-installed, installer opened instead")
+    st = run_worker({"mode": "manual", "target": None, "reason": "This account cannot write to /Applications, so the app cannot replace itself."})
+    ok(st["state"] == "done" and launches == [] and quits == [] and opened == [dl_file] and "cannot write" in st["message"], "worker: /Applications not writable / dev checkout -> verified DMG opened with a clear message")
+    st = run_worker({"mode": "auto", "target": None, "reason": ""}, windows=True)
+    ok(st["state"] == "restarting" and launches and launches[0][0] == "win" and os.path.dirname(launches[0][1]) != tmpdl and quits == [1], "worker (Windows): verified Setup.exe launched silently from a private copy, app quits")
+    st = run_worker({"mode": "auto", "target": None, "reason": ""}, windows=True, decline=True)
+    ok(st["state"] == "error" and "administrator prompt" in st["message"] and quits == [], "worker (Windows): UAC declined -> error, app keeps running")
+    updater.download_and_verify_update = orig["download_and_verify_update"]
+
+    def boom(*a, **k):
+        raise updater.VerificationError("does not match its published SHA-256 checksum")
+    updater.download_and_verify_update = boom
+    quits.clear(); launches.clear()
+    ctl.update_download = {"state": "downloading"}
+    ctl._install_update_worker(dict(RESULT))
+    ok(ctl.update_download["state"] == "error" and ctl.update_download.get("verification_failed") and quits == [] and launches == [], "worker: checksum mismatch -> error, nothing installed")
+finally:
+    for k, v in orig.items():
+        setattr(updater, k, v)
+    ui_server.platform_compat.is_windows = orig_win
+    ui_server.platform_compat.linux_runtime = orig_linux
+stat = ctl.update_status()
+ok(stat["self_update"] is False and "self_update_reason" in stat and stat["docker_update"] is None, "status: self_update false for a dev checkout, no docker block")
+ui_server.platform_compat.linux_runtime = lambda: True
+ctl.update_result = dict(RESULT)
+stat = ctl.update_status()
+ok(stat["self_update"] is False and stat["docker_update"]["image"].endswith(":9.9.9"), "status (Docker): copyable update commands returned for the latest version")
+raises(RuntimeError, ctl.start_update_install)
+ui_server.platform_compat.linux_runtime = orig_linux
+ctl.update_result = None
+ctl.update_download = {"state": "idle"}
+raises(RuntimeError, ctl.start_update_install)
+ctl.update_download = {"state": "installing"}
+ok(ctl.start_update_install()["state"] == "installing", "install: a second click while installing is a no-op")
+ctl.update_download = {"state": "idle"}
+httpd = ThreadingHTTPServer(("127.0.0.1", 0), ui_server.Handler)   # the earlier server was shut down by the auto-check tests
+httpd.daemon_threads = True
+ui_server.Handler.controller, ui_server.Handler.token, ui_server.Handler.httpd = ctl, "tok", httpd
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+API = f"http://127.0.0.1:{httpd.server_address[1]}"
+ok(api("POST", "/api/updates/install", {}, auth=False)[0] == 401, "POST /api/updates/install needs the token")
+ok(api("POST", "/api/updates/install", {}, headers={"Origin": "http://evil.example"})[0] == 403, "POST /api/updates/install refuses a foreign Origin")
+ok(api("POST", "/api/updates/install", {})[0] == 409, "POST /api/updates/install before a check -> 409")
+
+section("self-update: UI / native shell / build wiring")
+mm2 = open(os.path.join(ROOT, "macos_shell", "main.m"), encoding="utf-8").read()
+ok('@"B2O_QUIT_FOR_UPDATE"' in mm2 and "[NSApp terminate:nil]" in mm2, "main.m: engine's quit line terminates the app gracefully")
+ok('B2O_QUIT_FOR_UPDATE' in open(os.path.join(ROOT, "ui_server.py"), encoding="utf-8").read(), "ui_server.py prints the quit line the shell listens for")
+html2 = open(os.path.join(ROOT, "ui", "index.html"), encoding="utf-8").read()
+js2 = open(os.path.join(ROOT, "ui", "app.js"), encoding="utf-8").read()
+ok(all(f'id="{i}"' in html2 for i in ("updateInstall", "updateInstallNote", "updateDocker")) and "Update Now" in html2, "index.html: Update Now button, status note, docker panel")
+ok("/api/updates/install" in js2 and "startReconnectPoll" in js2 and "location.reload()" in js2 and "navigator.clipboard" in js2 and "'restarting'" in js2 and "self_update" in js2 and "docker_update" in js2, "app.js: install call, restart reconnect poll, docker copy buttons")
+ok(not re.search(r"innerHTML|insertAdjacentHTML", js2.split("function copyText")[1].split("function renderUpdateModal")[0]), "docker panel is built with textContent / createElement only")
+
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

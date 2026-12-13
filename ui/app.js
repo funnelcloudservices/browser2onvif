@@ -1635,6 +1635,67 @@
     }
   }
 
+  const BUSY_STATES = ['downloading', 'verifying', 'installing', 'restarting'];
+  const INSTALL_LABELS = { downloading: 'Downloading\u2026', verifying: 'Verifying checksum\u2026',
+    installing: 'Installing & restarting\u2026', restarting: 'Installing & restarting\u2026' };
+
+  function copyText(text) {
+    const fallback = () => {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      let okCopy = false;
+      try { okCopy = document.execCommand('copy'); } catch (_) { okCopy = false; }
+      document.body.removeChild(area);
+      toast(okCopy ? 'Copied' : 'Select the command and copy it', okCopy ? undefined : 'error');
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => toast('Copied'), fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  // Docker / Unraid: a container cannot replace its own image, so show the exact host commands with Copy buttons.
+  function renderDockerUpdate(info) {
+    const box = $('#updateDocker');
+    if (!box) return;
+    box.hidden = !info;
+    const key = info ? JSON.stringify(info) : '';
+    if (box.dataset.key === key) return;   // unchanged: do not rebuild (keeps text selection)
+    box.dataset.key = key;
+    while (box.firstChild) box.removeChild(box.firstChild);
+    if (!info) return;
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = 'Docker cannot update itself from inside the container. Run one of these on the host:';
+    box.appendChild(hint);
+    (info.commands || []).forEach((cmd) => {
+      const row = document.createElement('div');
+      row.className = 'docker-command';
+      const label = document.createElement('span');
+      label.className = 'docker-command-label';
+      label.textContent = cmd.label;
+      const code = document.createElement('code');
+      code.textContent = cmd.command;
+      const copy = document.createElement('button');
+      copy.type = 'button';
+      copy.className = 'btn btn-secondary';
+      copy.textContent = 'Copy';
+      copy.addEventListener('click', () => copyText(cmd.command));
+      row.append(label, code, copy);
+      box.appendChild(row);
+    });
+    const image = document.createElement('p');
+    image.className = 'hint';
+    image.textContent = 'Image: ' + info.image;
+    box.appendChild(image);
+  }
+
   function renderUpdateModal() {
     const l = latestUpdate();
     const modal = $('#updateModal');
@@ -1652,12 +1713,15 @@
     $('#updateWarn').hidden = !warn;
     $('#updateWarn').textContent = warn;
 
-    const busy = dl.state === 'downloading';
+    const busy = BUSY_STATES.includes(dl.state);
+    const downloading = dl.state === 'downloading';
+    const selfUpdate = !!(upd.status && upd.status.self_update);
+    const dockerInfo = upd.status && upd.status.docker_update;
     const done = dl.state === 'done' && dl.version === l.latest_version;
     const canDownload = !!l.download_url && l.macos_compatible !== false && l.eligible !== false;
     const prog = $('#updateProgress');
-    prog.hidden = !busy;
-    if (busy) {
+    prog.hidden = !downloading;
+    if (downloading) {
       const bar = $('#updateProgressBar');
       bar.classList.toggle('indeterminate', !dl.total);
       bar.style.width = dl.total ? Math.min(100, dl.percent || 0) + '%' : '';
@@ -1671,12 +1735,21 @@
       badge.classList.toggle('unverified', !dl.verified);
       badge.textContent = dl.verified ? '\u2713 SHA-256 verified' : 'Downloaded \u2014 no checksum published, not verified';
     }
+    const installBtn = $('#updateInstall');
+    installBtn.hidden = !selfUpdate || !!dockerInfo;
+    installBtn.disabled = busy || !canDownload;
+    installBtn.textContent = INSTALL_LABELS[dl.state] || 'Update Now';
     const dlBtn = $('#updateDownload');
-    dlBtn.hidden = done;
+    dlBtn.hidden = done || selfUpdate || !!dockerInfo;
     dlBtn.disabled = busy || !canDownload;
     dlBtn.textContent = busy ? 'Downloading\u2026' : 'Download & Verify (.dmg)';
-    $('#updateOpen').hidden = !done;
+    $('#updateOpen').hidden = !done || !!dockerInfo || (selfUpdate && !!dl.install && dl.verified);
     $('#updateSkip').disabled = busy;
+    const note = $('#updateInstallNote');
+    const noteText = (busy || dl.state === 'error' || (done && dl.install)) && selfUpdate ? (dl.message || '') : '';
+    note.hidden = !noteText;
+    note.textContent = noteText;
+    renderDockerUpdate(dockerInfo);
   }
 
   function openUpdateModal() {
@@ -1687,7 +1760,7 @@
   function closeUpdateModal() { $('#updateModal').classList.remove('open'); }
 
   function managePoll() {
-    const busy = upd.status && upd.status.download && upd.status.download.state === 'downloading';
+    const busy = !!(upd.status && upd.status.download && BUSY_STATES.includes(upd.status.download.state));
     if (busy && !upd.poll) upd.poll = setInterval(loadUpdateStatus, 700);
     if (!busy && upd.poll) { clearInterval(upd.poll); upd.poll = null; }
   }
@@ -1695,8 +1768,37 @@
   async function loadUpdateStatus() {
     try {
       upd.status = await api('/api/updates/status');
+      const dl = upd.status.download || {};
+      if (dl.state === 'restarting' && !upd.restarting) upd.restarting = { from: upd.status.current_version };
       renderUpdates();
-    } catch (_) { /* the connection banner already reports a lost engine */ }
+    } catch (_) {
+      // The engine going away while an update restarts it is expected; otherwise the connection banner reports it.
+      if (upd.restarting) startReconnectPoll();
+    }
+  }
+
+  // After "Update Now" the app quits and reopens by itself. A browser tab / reused window polls until the new
+  // version answers, then reloads. (The native macOS / Windows window is simply replaced by the relaunched app.)
+  function startReconnectPoll() {
+    if (upd.reconnect) return;
+    const note = $('#updateInstallNote');
+    if (note) { note.hidden = false; note.textContent = 'Installing & restarting Browser2ONVIF\u2026 the window will reopen by itself.'; }
+    let tries = 0;
+    upd.reconnect = setInterval(async () => {
+      tries += 1;
+      try {
+        const status = await api('/api/updates/status');
+        if (status.current_version !== upd.restarting.from) {
+          clearInterval(upd.reconnect);
+          location.reload();
+        }
+      } catch (_) {
+        if (tries >= 120) {
+          clearInterval(upd.reconnect);
+          if (note) note.textContent = 'Browser2ONVIF is restarting. If this window does not reopen, open the app again.';
+        }
+      }
+    }, 1500);
   }
 
   async function checkUpdates(manual) {
@@ -1728,6 +1830,12 @@
 
   async function startUpdateDownload() {
     const result = await run(() => api('/api/updates/download', { method: 'POST' }));
+    await loadUpdateStatus();
+    return result;
+  }
+
+  async function startUpdateInstall() {
+    const result = await run(() => api('/api/updates/install', { method: 'POST' }));
     await loadUpdateStatus();
     return result;
   }
@@ -1854,6 +1962,7 @@
       if (e.key === 'Escape' && $('#updateModal').classList.contains('open')) closeUpdateModal();
     });
     $('#updateDownload').addEventListener('click', startUpdateDownload);
+    $('#updateInstall').addEventListener('click', startUpdateInstall);
     $('#updateOpen').addEventListener('click', () => run(() => api('/api/updates/open', { method: 'POST', body: { target: 'dmg' } }), 'Opening the installer'));
     $('#updatePage').addEventListener('click', () => run(() => api('/api/updates/open', { method: 'POST', body: { target: 'release_page' } })));
     $('#updateSkip').addEventListener('click', async () => {

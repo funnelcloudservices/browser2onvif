@@ -29,6 +29,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -818,6 +819,12 @@ class Controller:
             "download": download,
             "default_feed_url": updater.DEFAULT_FEED_URL,
         })
+        docker = platform_compat.linux_runtime()
+        plan = {"mode": "manual", "reason": ""} if docker else updater.self_update_plan()
+        data["self_update"] = plan["mode"] == "auto"
+        data["self_update_reason"] = plan.get("reason", "")
+        data["docker_update"] = (updater.docker_update_info(latest["latest_version"])
+                                 if docker and latest and latest.get("latest_version") else None)
         return data
 
     def check_updates(self, automatic=False):
@@ -989,6 +996,128 @@ class Controller:
             raise RuntimeError("The downloaded file changed after it was verified. Download it again.")
         self._launch_open(real)
         return {"ok": True, "opened": "dmg", "verified": bool(download.get("verified"))}
+
+    # ---- hands-free install (macOS .app swap / Windows silent Setup) -------
+    BUSY_UPDATE_STATES = ("downloading", "verifying", "installing", "restarting")
+
+    def start_update_install(self):
+        """One click: download, verify SHA-256, then swap/run the installer and restart. Docker cannot self-update."""
+        if platform_compat.linux_runtime():
+            raise RuntimeError(DOCKER_UPDATE_MESSAGE)
+        with self.update_state_lock:
+            current = dict(self.update_download)
+            result = dict(self.update_result) if self.update_result else None
+            if current.get("state") in self.BUSY_UPDATE_STATES:
+                return current
+            if not result or result.get("status") != "update_available":
+                raise RuntimeError("Check for updates first.")
+            if not result.get("download_url"):
+                raise RuntimeError("This release has no installer to download. Use View Release Page instead.")
+            if not result.get("macos_compatible", True):
+                raise RuntimeError(f"This release needs macOS {result.get('min_macos_version')} or newer.")
+            if not result.get("eligible", True):
+                raise RuntimeError("This release was published after your update period ended.")
+            self.update_download = {
+                "state": "downloading", "version": result["latest_version"], "bytes": 0, "total": None,
+                "percent": 0, "path": "", "sha256": "", "verified": False,
+                "message": "Downloading update\u2026", "install": True,
+            }
+            state = dict(self.update_download)
+        self.background(self._install_update_worker, result, name="update-install")
+        return state
+
+    def _install_update_worker(self, result):
+        work_dir = None
+        try:
+            version = result["latest_version"]
+            allow_private = updater.is_private_host(updater._host_of(result.get("feed_url")))
+
+            def progress(done, total):
+                self._set_download(bytes=done, total=total, percent=int(done * 100 / total) if total else 0,
+                                   message="Downloading update\u2026")
+
+            try:
+                info = updater.download_and_verify_update(
+                    result["download_url"], result.get("sha256"), updater.default_download_dir(), progress,
+                    allow_private=allow_private)
+            except updater.VerificationError as error:
+                self._set_download(state="error", verification_failed=True, message=str(error))
+                self.log(f"Update download: {error}")
+                return
+            done = dict(path=info["path"], sha256=info["sha256"], verified=info["verified"], bytes=info["size"],
+                        total=info["size"], percent=100)
+            if not info["verified"]:   # never install an unverified file automatically
+                self._set_download(state="done", message="No checksum was published for this release, so it was not "
+                                   "installed automatically. The installer was opened instead.", **done)
+                self._launch_open(info["path"])
+                return
+            self._set_download(state="verifying", message="Verifying checksum\u2026", **done)
+            plan = updater.self_update_plan()
+            if plan["mode"] != "auto":
+                self._set_download(state="done", message=(plan["reason"] + " The verified installer was opened.").strip(),
+                                   **done)
+                self._launch_open(info["path"])
+                return
+            self._set_download(state="installing", message="Installing update\u2026")
+            work_dir = tempfile.mkdtemp(prefix="b2o-update-")   # private (0700) staging area
+            staged = updater.stage_verified_file(info["path"], info["sha256"], work_dir,
+                                                 os.path.basename(info["path"]))   # re-hashed while copying
+            log_dir = platform_compat.logs_dir_path()
+            os.makedirs(log_dir, mode=0o700, exist_ok=True)
+            log_path = os.path.join(log_dir, "update-helper.log")
+            ppid = os.getppid()
+            if platform_compat.is_windows():
+                updater.launch_windows_installer(staged, ppid if ppid > 1 else os.getpid(), log_path)
+                work_dir = None   # the installer reads the staged copy; Windows temp cleanup removes it later
+            else:
+                pids = [os.getpid()]
+                if ppid > 1 and self._parent_is_app_shell(plan["target"]):
+                    pids.append(ppid)
+                helper = updater.launch_self_update(staged, plan["target"], pids, work_dir, log_path)
+                status = updater.read_helper_status(helper["status_file"])
+                if status != "ready":
+                    reason = status.split(":", 1)[-1].strip() or "unknown error"
+                    self._set_download(state="error", message="Update not installed: " + reason + ". Nothing was changed.")
+                    self.log(f"Update {version} not installed: {reason}")
+                    return
+                work_dir = None   # the helper owns (and cleans up) its files from here
+            self._set_download(state="restarting", message="Installing & restarting\u2026")
+            with self.update_state_lock:
+                snapshot = dict(self.update_download)
+            self.publish("update_download", {"download": snapshot})
+            self.log(f"Update {version}: verified; installing and restarting.")
+            self._request_app_quit()
+        except Exception as error:   # never crash the running app over an update problem
+            self._set_download(state="error", message=str(error) if isinstance(error, updater.UpdateError)
+                               else f"The update could not be installed ({type(error).__name__}).")
+            self.log(f"Update install failed ({type(error).__name__}): {error}")
+        finally:
+            if work_dir:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+    @staticmethod
+    def _parent_is_app_shell(target):
+        """True when our parent process is the native shell inside this .app (so it should quit too)."""
+        try:
+            out = subprocess.run(["/bin/ps", "-p", str(os.getppid()), "-o", "command="], capture_output=True,
+                                 text=True, timeout=5).stdout
+            return bool(target) and os.path.join(target, "Contents", "MacOS") in out
+        except Exception:
+            return False
+
+    def _request_app_quit(self):
+        """Quit cleanly so the helper/installer can replace the files. macOS: the native shell quits on this stdout
+        line (it stops cameras via /api/shutdown); Windows: stop cameras and exit (the launcher exits with us)."""
+        def stop():
+            _shutdown(self, getattr(Handler, "httpd", None))
+
+        if platform_compat.is_windows():
+            timer = threading.Timer(1.0, stop)
+        else:
+            print("B2O_QUIT_FOR_UPDATE", flush=True)
+            timer = threading.Timer(15.0, stop)   # fallback if the shell did not react
+        timer.daemon = True
+        timer.start()
 
     # ---- ONVIF camera credentials -----------------------------------------
     def apply_onvif_credentials(self):
@@ -1500,6 +1629,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, ctl.start_update_download())
         if path == "/api/updates/open":
             return self._json(200, ctl.open_update(body))
+        if path == "/api/updates/install":
+            return self._json(200, ctl.start_update_install())
         if path == "/api/diagnostics/save":   # desktop web views that cannot download a blob: save to ~/Downloads
             if platform_compat.linux_runtime():
                 raise ValueError("Use Download Diagnostics in the browser; this server has no Downloads folder.")
