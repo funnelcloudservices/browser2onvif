@@ -20,15 +20,15 @@ sys.path.insert(0, ROOT)
 import app_core, camera, diagnostics, platform_compat, ui_server  # noqa: E402
 from diagnostics import scrub_text  # noqa: E402
 
-SECRETS = ["hunter2", "supersecret", "abc123", "xyz", "mattking", "jdoe", "user@example.com", "AA:BB:CC:DD:EE:FF",
-           "10.0.0.200", "192.168.1.50", "10.0.0.50", "172.20.5.9", "8.8.8.8", "203.0.113.77"]
+SECRETS = ["hunter2", "supersecret", "abc123", "xyz", "asmith", "jdoe", "user@example.com", "AA:BB:CC:DD:EE:FF",
+           "10.12.34.56", "192.168.1.50", "10.12.34.78", "172.20.5.9", "8.8.8.8", "203.0.113.77"]
 
 
 class Runtime:
     def __init__(self, state="running", encoder="h264_videotoolbox"):
         self.state, self.encoder, self.frames = state, encoder, 1234
-        self.detail = "Streaming Front Porch Cam at rtsp://admin:hunter2@10.0.0.50:8600/live"
-        self.advertised_ip, self.rtsp_url, self.device_xaddr = "10.0.0.200", "rtsp://10.0.0.200:8600/live", "http://10.0.0.200:8100/x"
+        self.detail = "Streaming Front Porch Cam at rtsp://admin:hunter2@10.12.34.78:8600/live"
+        self.advertised_ip, self.rtsp_url, self.device_xaddr = "10.12.34.56", "rtsp://10.12.34.56:8600/live", "http://10.12.34.56:8100/x"
 
 
 class FakeController:
@@ -40,10 +40,10 @@ class FakeController:
                 {"id": "11111111-aaaa", "name": "Front Porch Cam", "url": "https://admin:hunter2@cams.example.org/live?token=abc123",
                  "headless": True},
                 {"id": "22222222-bbbb", "name": "Garage Window", "source_type": "window", "window_id": 7,
-                 "app_name": "SecretApp", "window_title": "Quarterly Budget - mattking", "bundle_id": "com.secret.app"},
+                 "app_name": "SecretApp", "window_title": "Quarterly Budget - asmith", "bundle_id": "com.secret.app"},
             ],
             "start_on_open": True, "open_at_login": False,
-            "unifi_host": "10.0.0.1", "unifi_username": "protect-admin", "unifi_password_saved": True,
+            "unifi_host": "10.12.34.1", "unifi_username": "protect-admin", "unifi_password_saved": True,
         }
         self.runtimes = {"11111111-aaaa": Runtime(), "22222222-bbbb": Runtime("stopped", "")}
         self.logs = []
@@ -71,7 +71,7 @@ class ScrubTextTests(unittest.TestCase):
         return out
 
     def test_ipv4_private_and_public(self):
-        out = self.gone("a 10.0.0.200 b 192.168.1.50, c 172.20.5.9. d 8.8.8.8 e 203.0.113.77;", "10.0.0.200", "192.168.1.50",
+        out = self.gone("a 10.12.34.56 b 192.168.1.50, c 172.20.5.9. d 8.8.8.8 e 203.0.113.77;", "10.12.34.56", "192.168.1.50",
                         "172.20.5.9", "8.8.8.8", "203.0.113.77")
         self.assertEqual(out.count("[REDACTED_IP]"), 5)
 
@@ -86,7 +86,7 @@ class ScrubTextTests(unittest.TestCase):
         self.assertIn("::1", scrub_text("loopback ::1"))
 
     def test_rtsp_credentials(self):
-        out = self.gone("opened rtsp://admin:hunter2@10.0.0.50:8600/live ok", "hunter2", "admin:", "10.0.0.50")
+        out = self.gone("opened rtsp://admin:hunter2@10.12.34.78:8600/live ok", "hunter2", "admin:", "10.12.34.78")
         self.assertIn("[REDACTED_URL]", out)
 
     def test_https_credentials_even_on_allowed_hosts(self):
@@ -122,7 +122,7 @@ class ScrubTextTests(unittest.TestCase):
         self.assertEqual(scrub_text("fetch http://cam.example.org/a."), "fetch [REDACTED_URL].")
 
     def test_home_directories(self):
-        out = self.gone("/Users/mattking/Documents/x.json", "mattking")
+        out = self.gone("/Users/asmith/Documents/x.json", "asmith")
         self.assertIn("/Users/[REDACTED]/Documents", out)
         out = self.gone(r"C:\Users\jdoe\AppData\Local\b2o", "jdoe")
         self.assertIn("AppData", out)
@@ -141,8 +141,8 @@ class ScrubTextTests(unittest.TestCase):
         self.assertEqual(out, "cam_1: encoding with libx264.")
 
     def test_everything_at_once_and_idempotent(self):
-        blob = ("rtsp://admin:hunter2@10.0.0.50:8600/live Authorization: Bearer supersecret ?token=abc123&password=xyz "
-                "/Users/mattking/Documents/x C:\\Users\\jdoe\\AppData\\y user@example.com AA:BB:CC:DD:EE:FF 192.168.1.50 8.8.8.8")
+        blob = ("rtsp://admin:hunter2@10.12.34.78:8600/live Authorization: Bearer supersecret ?token=abc123&password=xyz "
+                "/Users/asmith/Documents/x C:\\Users\\jdoe\\AppData\\y user@example.com AA:BB:CC:DD:EE:FF 192.168.1.50 8.8.8.8")
         out = self.gone(blob, *SECRETS[:11])
         self.assertEqual(scrub_text(out), out)
 
@@ -151,10 +151,10 @@ class DiagnosticsDataTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.ctl = FakeController()
-        write_log([f"line {i}" for i in range(400)] + ["Front Porch Cam: encoding with h264_videotoolbox.", "Garage Window: capturing 'Quarterly Budget - mattking'",
-                   "rtsp://admin:hunter2@10.0.0.50:8600/live", "Authorization: Bearer supersecret",
-                   "GET /x?token=abc123&password=xyz from 192.168.1.50", "/Users/mattking/Documents/x user@example.com AA:BB:CC:DD:EE:FF",
-                   r"C:\Users\jdoe\AppData\Local\x 8.8.8.8 10.0.0.200 hostname-check"])
+        write_log([f"line {i}" for i in range(400)] + ["Front Porch Cam: encoding with h264_videotoolbox.", "Garage Window: capturing 'Quarterly Budget - asmith'",
+                   "rtsp://admin:hunter2@10.12.34.78:8600/live", "Authorization: Bearer supersecret",
+                   "GET /x?token=abc123&password=xyz from 192.168.1.50", "/Users/asmith/Documents/x user@example.com AA:BB:CC:DD:EE:FF",
+                   r"C:\Users\jdoe\AppData\Local\x 8.8.8.8 10.12.34.56 hostname-check"])
 
     def test_summary_fields(self):
         info = diagnostics.summary(self.ctl)

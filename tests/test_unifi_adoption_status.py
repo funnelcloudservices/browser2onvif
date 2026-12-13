@@ -93,8 +93,8 @@ def row(ip, port, adopted=True, state="CONNECTED", name="Cam", **extra):
 def T(cid, host, shared=False): return {"id": cid, "host": host, "shared_ip": shared}
 
 print("== unifi._protect_port / _row_state")
-ok(unifi._protect_port(row("10.0.0.202", 8102)) == "8102", "port from thirdPartyCameraInfo.port")
-ok(unifi._protect_port({"host": "10.0.0.9:8100"}) == "8100" and unifi._protect_port({"host": "10.0.0.9"}) == "", "port from host:port, or none")
+ok(unifi._protect_port(row("192.168.1.102", 8102)) == "8102", "port from thirdPartyCameraInfo.port")
+ok(unifi._protect_port({"host": "192.168.1.9:8100"}) == "8100" and unifi._protect_port({"host": "192.168.1.9"}) == "", "port from host:port, or none")
 ok(unifi._row_state(row("1.1.1.1", 1)) == "adopted", "isAdopted + CONNECTED -> adopted")
 ok(unifi._row_state(row("1.1.1.1", 1, state="DISCONNECTED")) == "adopted_offline", "isAdopted + DISCONNECTED -> adopted_offline")
 ok(unifi._row_state({"isAdopted": True, "isConnected": False}) == "adopted_offline", "isConnected false -> adopted_offline")
@@ -104,47 +104,47 @@ ok(unifi._row_state(row("1.1.1.1", 1, adopted=False, isAdopting=True)) == "pendi
 ok(unifi._row_state(row("1.1.1.1", 1, isAdoptedByOther=True)) == "pending", "adopted by another console is not ours")
 
 print("== unifi.match_adoption")
-rows_ = [row("10.0.0.200", 8100, name="Carrot"), row("10.0.0.201", 8101, state="DISCONNECTED", name="AirNav"),
-         row("10.0.0.202", 8102, adopted=False), 7, None, "x", {"host": 5}]
-m = unifi.match_adoption(rows_, [T("a", "10.0.0.200:8100"), T("b", "10.0.0.201:8101"), T("c", "10.0.0.202:8102"), T("d", "10.0.0.203:8103")])
-ok(m["a"] == {"state": "adopted", "protect_name": "Carrot", "protect_id": "p-10.0.0.200-8100"}, f"adopted + name/id {m['a']}")
+rows_ = [row("192.168.1.100", 8100, name="Carrot"), row("192.168.1.101", 8101, state="DISCONNECTED", name="AirNav"),
+         row("192.168.1.102", 8102, adopted=False), 7, None, "x", {"host": 5}]
+m = unifi.match_adoption(rows_, [T("a", "192.168.1.100:8100"), T("b", "192.168.1.101:8101"), T("c", "192.168.1.102:8102"), T("d", "192.168.1.103:8103")])
+ok(m["a"] == {"state": "adopted", "protect_name": "Carrot", "protect_id": "p-192.168.1.100-8100"}, f"adopted + name/id {m['a']}")
 ok(m["b"]["state"] == "adopted_offline" and m["c"]["state"] == "pending" and m["d"]["state"] == "not_adopted", "offline / pending / not_adopted; garbage rows ignored")
-ok(unifi.match_adoption([row("10.0.0.201", 8100)], [T("a", "10.0.0.201:8101")])["a"]["state"] == "not_adopted", "same IP but a different ONVIF port does not match")
-ok(unifi.match_adoption([row("10.0.0.7", None)], [T("a", "10.0.0.7:8100")])["a"]["state"] == "adopted", "a port-less row matches a camera on its own IP")
-ok(unifi.match_adoption([row("10.0.0.7", None)], [T("a", "10.0.0.7:8100", shared=True)])["a"]["state"] == "not_adopted", "...but not a camera on a shared IP")
-m = unifi.match_adoption([row("10.0.0.7", None)], [T("a", "10.0.0.7:8100"), T("b", "10.0.0.7:8101")])
+ok(unifi.match_adoption([row("192.168.1.101", 8100)], [T("a", "192.168.1.101:8101")])["a"]["state"] == "not_adopted", "same IP but a different ONVIF port does not match")
+ok(unifi.match_adoption([row("192.168.1.7", None)], [T("a", "192.168.1.7:8100")])["a"]["state"] == "adopted", "a port-less row matches a camera on its own IP")
+ok(unifi.match_adoption([row("192.168.1.7", None)], [T("a", "192.168.1.7:8100", shared=True)])["a"]["state"] == "not_adopted", "...but not a camera on a shared IP")
+m = unifi.match_adoption([row("192.168.1.7", None)], [T("a", "192.168.1.7:8100"), T("b", "192.168.1.7:8101")])
 ok(m["a"]["state"] == m["b"]["state"] == "not_adopted", "...nor when two of our cameras use that IP")
-ok(unifi.match_adoption([row("10.0.0.9", 8100, adopted=False), row("10.0.0.9", 8100)], [T("a", "10.0.0.9:8100")])["a"]["state"] == "adopted", "an adopted row beats a stale discovered duplicate")
-ok(unifi.match_adoption([{"connectionHost": "10.0.0.4:8100", "isAdopted": True}], [T("a", "10.0.0.4:8100")])["a"]["state"] == "adopted", "connectionHost with port also matches")
+ok(unifi.match_adoption([row("192.168.1.9", 8100, adopted=False), row("192.168.1.9", 8100)], [T("a", "192.168.1.9:8100")])["a"]["state"] == "adopted", "an adopted row beats a stale discovered duplicate")
+ok(unifi.match_adoption([{"connectionHost": "192.168.1.4:8100", "isAdopted": True}], [T("a", "192.168.1.4:8100")])["a"]["state"] == "adopted", "connectionHost with port also matches")
 ok(unifi.match_adoption(None, [T("a", "1.2.3.4:5")])["a"]["state"] == "not_adopted" and unifi.match_adoption([], []) == {}, "empty inputs")
 
 print("== unifi._adopted_hosts ignores discovered-only rows")
-ok(unifi._adopted_hosts({"cameras": [row("10.0.0.202", 8102, adopted=False)]}) == set(), "an un-adopted discovered row is not 'already in Protect'")
-ok("10.0.0.202:8102" in unifi._adopted_hosts({"cameras": [row("10.0.0.202", 8102)]}), "thirdPartyCameraInfo.port gives ip:port for the pre-check")
+ok(unifi._adopted_hosts({"cameras": [row("192.168.1.102", 8102, adopted=False)]}) == set(), "an un-adopted discovered row is not 'already in Protect'")
+ok("192.168.1.102:8102" in unifi._adopted_hosts({"cameras": [row("192.168.1.102", 8102)]}), "thirdPartyCameraInfo.port gives ip:port for the pre-check")
 
 print("== unifi.get_adoption_status")
-targets = [T("a", "10.0.0.201:8101"), T("b", "10.0.0.202:8102")]
-c = use(FakeConsole(cameras=[row("10.0.0.201", 8101, name="AirNav"), row("10.0.0.202", 8102, state="DISCONNECTED")]))
-s = unifi.get_adoption_status("10.0.0.5", "admin", "uipass", targets)
+targets = [T("a", "192.168.1.101:8101"), T("b", "192.168.1.102:8102")]
+c = use(FakeConsole(cameras=[row("192.168.1.101", 8101, name="AirNav"), row("192.168.1.102", 8102, state="DISCONNECTED")]))
+s = unifi.get_adoption_status("192.168.1.2", "admin", "uipass", targets)
 ok(s["ok"] and s["cameras"]["a"]["state"] == "adopted" and s["cameras"]["b"]["state"] == "adopted_offline", "reads /proxy/protect/api/cameras")
 ok(s["adopted"] == 2 and s["total"] == 2 and c.count(CAMERAS_PATH) == 1 and c.count(BOOT) == 0 and not c.adopts(), "counts in-Protect cameras; read-only, no bootstrap needed")
 ok(all(r[0] == "GET" for r in c.requests if r[1] != "/api/auth/login"), "only GETs after sign-in")
-c = use(FakeConsole(fail_cameras=True, bootstrap={"cameras": [row("10.0.0.201", 8101)]}))
-s = unifi.get_adoption_status("10.0.0.5", "admin", "uipass", targets)
+c = use(FakeConsole(fail_cameras=True, bootstrap={"cameras": [row("192.168.1.101", 8101)]}))
+s = unifi.get_adoption_status("192.168.1.2", "admin", "uipass", targets)
 ok(s["ok"] and s["cameras"]["a"]["state"] == "adopted" and s["cameras"]["b"]["state"] == "not_adopted" and c.count(BOOT) == 1, "falls back to bootstrap when the cameras list fails")
 c = use(FakeConsole(fail_cameras=True, fail_bootstrap=True))
-s = unifi.get_adoption_status("10.0.0.5", "admin", "uipass", targets)
+s = unifi.get_adoption_status("192.168.1.2", "admin", "uipass", targets)
 ok(not s["ok"] and {v["state"] for v in s["cameras"].values()} == {"unknown"} and "camera list" in s["reason"], "both lists failing -> unknown with a reason")
 for user, pw in (("", ""), ("admin", "")):
     c = use(FakeConsole())
-    s = unifi.get_adoption_status("10.0.0.5", user, pw, targets)
+    s = unifi.get_adoption_status("192.168.1.2", user, pw, targets)
     ok(not s["ok"] and s["cameras"]["a"]["state"] == "unknown" and "username and password" in s["cameras"]["a"]["reason"] and not c.requests, f"no local login ({user!r}) -> unknown, nothing sent")
 c = use(FakeConsole())
-s = unifi.get_adoption_status("10.0.0.5", "admin", "wrongpass", targets)
+s = unifi.get_adoption_status("192.168.1.2", "admin", "wrongpass", targets)
 ok(not s["ok"] and "sign in" in s["reason"].lower() and "wrongpass" not in json.dumps(s), "bad login -> unknown, password redacted")
 s = unifi.get_adoption_status("", "admin", "uipass", targets)
 ok(not s["ok"] and s["cameras"]["b"]["state"] == "unknown", "no console address -> unknown")
-s = unifi.get_adoption_status("http://10.0.0.5", "admin", "uipass", targets)
+s = unifi.get_adoption_status("http://192.168.1.2", "admin", "uipass", targets)
 ok(not s["ok"] and "https" in s["reason"], "non-https console rejected")
 
 print("== GET /api/unifi/adoption-status")
@@ -156,7 +156,7 @@ ID_RUN, ID_RUN2, ID_STOP = "aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-000
 os.makedirs(os.path.dirname(app_core.config_path()), exist_ok=True)
 json.dump({"cameras": [], "start_on_open": False, "open_at_login": False}, open(app_core.config_path(), "w"))
 ctl = ui_server.Controller()
-rows = [body(ID_RUN, "AirNav", "running", "10.0.0.201", 8101), body(ID_RUN2, "Scanner", "running", "10.0.0.202", 8102), body(ID_STOP, "Idle")]
+rows = [body(ID_RUN, "AirNav", "running", "192.168.1.101", 8101), body(ID_RUN2, "Scanner", "running", "192.168.1.102", 8102), body(ID_STOP, "Idle")]
 ctl.config["cameras"] = [r[0] for r in rows]
 ctl.runtimes = {r[0]["id"]: r[1] for r in rows}
 secrets = {unifi.PASSWORD_ACCOUNT: "uipass"}
@@ -175,8 +175,8 @@ def req(method, path, payload=None, token="tok"):
 
 s, b = req("GET", "/api/unifi/adoption-status")
 ok(s == 200 and not b["configured"] and b["cameras"][ID_RUN]["state"] == "unknown" and "No UniFi console" in b["reason"], "no NVR configured -> unknown + reason")
-ctl.config.update({"unifi_host": "10.0.0.5", "unifi_username": "admin", "unifi_password_saved": True})
-c = use(FakeConsole(cameras=[row("10.0.0.201", 8101, name="AirNav"), row("10.0.0.202", 8102, adopted=False)]))
+ctl.config.update({"unifi_host": "192.168.1.2", "unifi_username": "admin", "unifi_password_saved": True})
+c = use(FakeConsole(cameras=[row("192.168.1.101", 8101, name="AirNav"), row("192.168.1.102", 8102, adopted=False)]))
 s, b = req("GET", "/api/unifi/adoption-status")
 ok(s == 200 and b["ok"] and b["configured"] and b["cameras"][ID_RUN]["state"] == "adopted" and b["cameras"][ID_RUN2]["state"] == "pending", f"running cameras matched {b.get('cameras')}")
 ok(ID_STOP not in b["cameras"] and b["adopted"] == 1 and b["total"] == 2, "stopped cameras are left out; 1 of 2 in Protect")
@@ -188,7 +188,7 @@ s, b = req("GET", "/api/unifi/adoption-status", token="")
 ok(s in (401, 403), "needs the API token")
 s, b = req("POST", f"/api/cameras/{ID_RUN2}/adopt-unifi")
 ok(s == 200 and b["ok"] and ctl._adoption_cache is None, "adopting drops the cached status")
-c.cameras = [row("10.0.0.201", 8101), row("10.0.0.202", 8102)]
+c.cameras = [row("192.168.1.101", 8101), row("192.168.1.102", 8102)]
 s, b = req("GET", "/api/unifi/adoption-status")
 ok(b["cameras"][ID_RUN2]["state"] == "adopted" and b["adopted"] == 2, "next GET shows the newly adopted camera")
 ctl._forget_adoption_status(); unifi_get = unifi.get_adoption_status

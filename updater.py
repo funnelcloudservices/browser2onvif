@@ -763,7 +763,7 @@ def should_auto_check(settings, now=None, interval_seconds=CHECK_INTERVAL_SECOND
 
 
 # ---------------------------------------------------------------- hands-free self-update (macOS .app swap, Windows silent Setup)
-# Drafted on Matt's aiserver (qwen2.5-coder:14b), reviewed and corrected here.
+# Drafted with a local model (qwen2.5-coder:14b), reviewed and corrected here.
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
