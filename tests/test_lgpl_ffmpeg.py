@@ -133,7 +133,7 @@ if yaml:
     doc = yaml.safe_load(workflow)
     ok(doc["permissions"] == {"contents": "read"}, "workflow default is contents: read")
     writers = [name for name, job in doc["jobs"].items() if (job.get("permissions") or {}).get("contents") == "write"]
-    ok(writers == ["release"], f"only the release job may write contents ({writers})")
+    ok(writers == ["release", "release-windows"], f"only the release jobs may write contents ({writers})")
     leaks = [(name, step.get("name")) for name, job in doc["jobs"].items() for step in job["steps"] if "${{" in str(step.get("run", ""))]
     ok(not leaks, f"no expression interpolation inside run: blocks ({leaks})")
     ok(doc["jobs"]["build-macos"]["runs-on"] == "macos-latest", "macOS job runs on the arm64 macos-latest image")
