@@ -16,6 +16,7 @@ overlays are skipped (the stream keeps running) and the UI says why.
 """
 
 import io
+import math
 import os
 import re
 import secrets
@@ -370,24 +371,64 @@ def _with_opacity(layer, opacity):
     return layer
 
 
+_DIGITS = "0123456789"
+
+
+def _digit_advance(font):
+    """Widest 0-9 advance for this font, cached on the font object (fonts are themselves cached per size)."""
+    width = getattr(font, "_b2o_digit_advance", None)
+    if width is None:
+        width = max(font.getlength(d) for d in _DIGITS)
+        try:
+            font._b2o_digit_advance = width
+        except Exception:
+            pass
+    return width
+
+
+def _tabular_runs(text, font):
+    """Lay text out with tabular figures: every digit sits centered in a cell as wide as the widest digit, and
+    runs of other characters keep their natural advance (and kerning). Returns ([(x, run)], total_advance), so
+    the width depends only on the string's shape (a clock's AM/PM stops jittering as the seconds tick)."""
+    cell = _digit_advance(font)
+    runs, x = [], 0.0
+    for run in re.findall(r"[0-9]|[^0-9]+", text):
+        advance = font.getlength(run)
+        if run in _DIGITS:
+            runs.append((x + (cell - advance) / 2.0, run))
+            x += cell
+        else:
+            runs.append((x, run))
+            x += advance
+    return runs, x
+
+
 def render_text_layer(overlay, text, scale):
     """RGBA bitmap of the text, with the optional dark rounded pill behind it and opacity applied."""
     px = max(8, int(round(overlay["size"] * scale)))
     font = _font(px)
+    pill = overlay.get("bg_pill", True)
     probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-    stroke = 0 if overlay.get("bg_pill", True) else max(1, px // 16)
-    left, top, right, bottom = probe.textbbox((0, 0), text, font=font, stroke_width=stroke)
-    pad_x = int(round(px * 0.45)) if overlay.get("bg_pill", True) else stroke + 1
-    pad_y = int(round(px * 0.22)) if overlay.get("bg_pill", True) else stroke + 1
-    width = max(1, right - left + 2 * pad_x)
+    stroke = 0 if pill else max(1, px // 16)
+    _, top, _, bottom = probe.textbbox((0, 0), text, font=font, stroke_width=stroke)
+    runs, advance = _tabular_runs(text, font)
+    pad_x = int(round(px * 0.45)) if pill else stroke + 1
+    pad_y = int(round(px * 0.22)) if pill else stroke + 1
+    width = max(1, int(math.ceil(advance)) + 2 * stroke + 2 * pad_x)
     height = max(1, bottom - top + 2 * pad_y)
     layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
-    if overlay.get("bg_pill", True):
+    if pill:
         draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=min(height // 2, int(px * 0.5)),
                                fill=(0, 0, 0, int(255 * PILL_ALPHA)))
-    draw.text((pad_x - left, pad_y - top), text, font=font, fill=_hex_rgb(overlay["text_color"]) + (255,),
-              stroke_width=stroke, stroke_fill=(0, 0, 0, 200))
+    x0, y = pad_x + stroke, pad_y - top
+    if stroke:   # all outlines first, so one glyph's stroke never covers its neighbour's fill
+        outline = (0, 0, 0, 200)
+        for x, run in runs:
+            draw.text((x0 + x, y), run, font=font, fill=outline, stroke_width=stroke, stroke_fill=outline)
+    color = _hex_rgb(overlay["text_color"]) + (255,)
+    for x, run in runs:
+        draw.text((x0 + x, y), run, font=font, fill=color)
     return _with_opacity(layer, overlay["opacity"])
 
 

@@ -127,6 +127,54 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(overlays.place("bottom-right", (500, 500), (100, 100), 10, 10), (0, 0))
 
 
+class TabularDigitTests(unittest.TestCase):
+    """Digits render on a fixed advance, so a ticking clock never changes width or nudges AM/PM."""
+    TIMES = ("3:51:11 PM", "3:58:08 PM", "3:00:00 PM", "3:47:52 PM", "3:11:11 PM", "3:44:44 PM")
+
+    def test_width_constant_across_digits(self):
+        for kind in ({"type": "clock", "show_seconds": True},
+                     {"type": "clock", "show_seconds": True, "bg_pill": False},
+                     {"type": "date", "date_format": "numeric"}):
+            ov = overlays.normalize_overlay(dict(kind, size=32))
+            texts = self.TIMES if kind["type"] == "clock" else ("11/11/2026", "12/08/2026", "10/30/2020")
+            sizes = {overlays.render_text_layer(ov, t, 1.0).size for t in texts}
+            self.assertEqual(len(sizes), 1, (kind, sizes))
+
+    def test_layout_tabular_with_proportional_font(self):
+        # The box's fallback fonts (DejaVu) already have equal-width digits, so check the layout against a font
+        # whose digits really differ in width, like SF / Helvetica / Segoe UI on the Mac and Windows.
+        widths = dict(zip("0123456789", (10, 5, 9, 9, 10, 9, 9, 8, 9, 9)), **{":": 4, " ": 4, "P": 11, "M": 13})
+
+        class Proportional:
+            def getlength(self, s):
+                return float(sum(widths[c] for c in s))
+
+        font = Proportional()
+        layouts = [overlays._tabular_runs(t, font) for t in self.TIMES]
+        self.assertEqual(len({total for _, total in layouts}), 1)
+        self.assertEqual(len({runs[-1] for runs, _ in layouts}), 1)          # " PM" run at the same x
+        runs, _ = overlays._tabular_runs("1:11", font)
+        self.assertEqual(runs[0], (2.5, "1"))                                   # narrow digit centered in its cell
+
+    def test_am_pm_pixels_fixed(self):
+        ov = overlays.normalize_overlay({"type": "clock", "show_seconds": True, "size": 32, "bg_pill": False})
+        font = overlays._font(32)
+        pm = int(font.getlength("PM")) - 2
+        crops = set()
+        for t in self.TIMES:
+            layer = overlays.render_text_layer(ov, t, 1.0)
+            w, h = layer.size
+            crops.add(layer.crop((w - pm - 3, 0, w, h)).tobytes())
+        self.assertEqual(len(crops), 1)
+
+    def test_digits_still_drawn(self):
+        ov = overlays.normalize_overlay({"type": "clock", "size": 32})
+        a = overlays.render_text_layer(ov, "3:51 PM", 1.0)
+        b = overlays.render_text_layer(ov, "3:58 PM", 1.0)
+        self.assertEqual(a.size, b.size)
+        self.assertNotEqual(a.tobytes(), b.tobytes())
+
+
 class CompositeTests(unittest.TestCase):
     def setUp(self):
         self.base = tempfile.mkdtemp(dir=TMP)
