@@ -589,3 +589,11 @@ input::placeholder { color: var(--text-3); }
 .expired-text { margin: 0 0 10px; color: var(--text); font-weight: 500; user-select: text; -webkit-user-select: text; }
 .expired-card .hint { margin: 0; }
 .expired-actions { justify-content: center; flex-wrap: wrap; }
+
+/* ---------- Diagnostics & Support ---------- */
+.diagnostics-panel { margin-top: 16px; }
+.diag-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; flex: none; }
+.diag-privacy { color: var(--text-2); }
+.diag-status { min-height: 0; user-select: text; -webkit-user-select: text; }
+.diag-status:empty { display: none; }
+@media (max-width: 760px) { .diagnostics-panel .setting { flex-direction: column; align-items: flex-start; } .diag-actions { justify-content: flex-start; } }

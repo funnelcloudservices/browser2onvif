@@ -44,6 +44,7 @@ if HERE not in sys.path:
 import app_core  # noqa: E402
 import build_expiry  # noqa: E402
 import camera  # noqa: E402
+import diagnostics  # noqa: E402
 import discovery  # noqa: E402
 import netutil  # noqa: E402
 import nvr_integrations  # noqa: E402
@@ -1268,6 +1269,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, ctl.onvif_credentials_view())
         if path == "/api/updates/status":
             return self._json(200, ctl.update_status())
+        if path == "/api/diagnostics":   # scrubbed, non-sensitive summary + pre-filled GitHub issue link
+            return self._json(200, diagnostics.summary(ctl))
+        if path == "/api/diagnostics/export":   # scrubbed .zip; generated locally, never sent anywhere
+            data, filename = diagnostics.build_diagnostics_zip(ctl)
+            return self._send(200, data, "application/zip",
+                              extra={"Content-Disposition": f'attachment; filename="{filename}"'})
         if path == "/api/build-info":
             info = dict(ctl.build_expiry())
             info["version"] = updater.get_current_version()
@@ -1402,6 +1409,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, ctl.start_update_download())
         if path == "/api/updates/open":
             return self._json(200, ctl.open_update(body))
+        if path == "/api/diagnostics/save":   # desktop web views that cannot download a blob: save to ~/Downloads
+            if platform_compat.linux_runtime():
+                raise ValueError("Use Download Diagnostics in the browser; this server has no Downloads folder.")
+            return self._json(200, {"path": diagnostics.save_diagnostics_zip(ctl)})
         if path == "/api/logs/clear":
             ctl.clear_logs()
             return self._json(200, {"ok": True})

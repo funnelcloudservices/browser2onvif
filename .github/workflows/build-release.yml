@@ -34,7 +34,7 @@ env:
 
 jobs:
   test:
-    name: Tests (all 11 suites)
+    name: Tests (all 12 suites)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,7 +52,7 @@ jobs:
           for t in tests/test_build_expiry.py tests/test_nvr_integrations.py tests/test_onvif_credentials.py \
                    tests/test_screen_capture.py tests/test_security_hardening.py tests/test_updater.py \
                    tests/smoke_test_ui.py tests/test_windows_port.py tests/test_lgpl_ffmpeg.py \
-                   tests/test_docker_support.py; do
+                   tests/test_docker_support.py tests/test_diagnostics.py; do
             echo "::group::$t"; python "$t"; echo "::endgroup::"
           done
           python -m unittest -v tests/test_dmg_packaging.py

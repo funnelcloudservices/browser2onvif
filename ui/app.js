@@ -1268,6 +1268,96 @@
     return checkUpdates(true);
   };
 
+
+  // ---------- diagnostics & support (generated locally; nothing is sent automatically) ----------
+  const diag = { issueUrl: '', fetchedAt: 0 };
+
+  // Same authenticated request as api(), but returns the response body as a Blob (the scrubbed .zip).
+  async function apiBlob(path) {
+    const res = await fetch(path, { headers: { 'X-Auth-Token': token } });
+    if (!res.ok) {
+      let message = res.status + ' ' + res.statusText;
+      try { const data = JSON.parse(await res.text()); if (data && data.error) message = data.error; } catch (_) { /* keep status */ }
+      throw new Error(message);
+    }
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = /filename="([^"]+)"/.exec(disposition);
+    return { blob: await res.blob(), filename: match ? match[1] : 'browser2onvif-diagnostics.zip' };
+  }
+
+  function setDiagStatus(text) { const n = $('#diagStatus'); if (n) n.textContent = text || ''; }
+
+  // The native macOS window cannot save a blob, so there the app writes the zip into ~/Downloads instead.
+  const nativeMacShell = () => !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.theme);
+
+  async function downloadDiagnostics() {
+    const button = $('#diagDownload');
+    button.disabled = true;
+    setDiagStatus('Preparing diagnostics\u2026');
+    try {
+      if (nativeMacShell()) {
+        const saved = await api('/api/diagnostics/save', { method: 'POST' });
+        setDiagStatus('Saved to ' + saved.path);
+        toast('Diagnostics saved to Downloads');
+      } else {
+        const { blob, filename } = await apiBlob('/api/diagnostics/export');
+        const url = URL.createObjectURL(blob);
+        const link = el('a');
+        link.href = url;
+        link.download = filename;
+        link.hidden = true;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        setDiagStatus('Downloaded ' + filename + '. Look inside before sharing it.');
+        toast('Diagnostics downloaded');
+      }
+    } catch (err) {
+      setDiagStatus('');
+      toast(err.message || String(err), 'error');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function openExternal(url) {
+    // A real link click (not window.open) so the native macOS window hands https links to the default browser.
+    const link = el('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.hidden = true;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+
+  async function refreshDiagnostics() {
+    const info = await api('/api/diagnostics');
+    diag.issueUrl = (info && info.github_issue_url) || '';
+    diag.fetchedAt = Date.now();
+    return diag.issueUrl;
+  }
+
+  async function reportIssue() {
+    // Use the link fetched when Settings opened while it is fresh: opening it straight from the click is never popup-blocked.
+    if (diag.issueUrl && Date.now() - diag.fetchedAt < 120000) {
+      openExternal(diag.issueUrl);
+      refreshDiagnostics().catch(() => {});
+      return;
+    }
+    const url = await run(refreshDiagnostics);
+    if (url) openExternal(url);
+  }
+
+  function wireDiagnostics() {
+    if (!$('#diagDownload')) return;
+    $('#diagDownload').addEventListener('click', downloadDiagnostics);
+    $('#diagReport').addEventListener('click', reportIssue);
+    refreshDiagnostics().catch(() => {});
+  }
+
   function wireUpdates() {
     $('#updCheck').addEventListener('click', () => checkUpdates(true));
     $('#autoCheckUpdates').addEventListener('change', async (e) => {
@@ -1534,6 +1624,7 @@
     $('#openAtLogin').addEventListener('change', (e) => saveSetting('open_at_login', e.target));
     $('#startOnOpen').addEventListener('change', (e) => saveSetting('start_on_open', e.target));
     wireUpdates();
+    wireDiagnostics();
     wireBuildExpiry();
     wireOnvifCreds();
   }

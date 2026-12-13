@@ -71,7 +71,7 @@ if (( EXPIRES_DAYS > 0 )); then EXPIRES_AT="$(iso_utc $(( BUILD_EPOCH + EXPIRES_
 # END build-channel
 
 # The Python files that ship inside the app (explicit on purpose: nothing else is copied in).
-PY_FILES=(app_core.py browser2onvif.py camera.py cdp.py discovery.py netutil.py onvif_server.py rtsp_server.py ui_server.py unifi.py nvr_integrations.py onvif_credentials.py updater.py build_expiry.py platform_compat.py platform_win.py)
+PY_FILES=(app_core.py browser2onvif.py camera.py cdp.py discovery.py netutil.py onvif_server.py rtsp_server.py ui_server.py unifi.py nvr_integrations.py onvif_credentials.py updater.py build_expiry.py platform_compat.py platform_win.py diagnostics.py)
 
 # Refuse to delete anything that is not an app bundle named Browser2ONVIF.app.
 safe_app_path() {

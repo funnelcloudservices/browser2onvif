@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Diagnostics & Support tests: the privacy scrubber, the scrubbed .zip, /api/diagnostics and /api/diagnostics/export.
+
+Runs anywhere (no Mac, no Docker, no cameras needed):
+
+    python3 tests/test_diagnostics.py        # or: python3 -m unittest -v tests/test_diagnostics.py
+"""
+import http.client, io, json, os, re, subprocess, sys, tempfile, threading, unittest, zipfile
+from http.server import ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+TMP = tempfile.mkdtemp(prefix="b2o-diag-")
+os.environ["HOME"] = TMP
+for _name in [k for k in os.environ if k.startswith("B2O_")]:
+    del os.environ[_name]
+sys.path.insert(0, ROOT)
+
+import app_core, camera, diagnostics, platform_compat, ui_server  # noqa: E402
+from diagnostics import scrub_text  # noqa: E402
+
+SECRETS = ["hunter2", "supersecret", "abc123", "xyz", "mattking", "jdoe", "user@example.com", "AA:BB:CC:DD:EE:FF",
+           "10.0.0.200", "192.168.1.50", "10.0.0.50", "172.20.5.9", "8.8.8.8", "203.0.113.77"]
+
+
+class Runtime:
+    def __init__(self, state="running", encoder="h264_videotoolbox"):
+        self.state, self.encoder, self.frames = state, encoder, 1234
+        self.detail = "Streaming Front Porch Cam at rtsp://admin:hunter2@10.0.0.50:8600/live"
+        self.advertised_ip, self.rtsp_url, self.device_xaddr = "10.0.0.200", "rtsp://10.0.0.200:8600/live", "http://10.0.0.200:8100/x"
+
+
+class FakeController:
+    closed = False
+
+    def __init__(self):
+        self.config = {
+            "cameras": [
+                {"id": "11111111-aaaa", "name": "Front Porch Cam", "url": "https://admin:hunter2@cams.example.org/live?token=abc123",
+                 "headless": True},
+                {"id": "22222222-bbbb", "name": "Garage Window", "source_type": "window", "window_id": 7,
+                 "app_name": "SecretApp", "window_title": "Quarterly Budget - mattking", "bundle_id": "com.secret.app"},
+            ],
+            "start_on_open": True, "open_at_login": False,
+            "unifi_host": "10.0.0.1", "unifi_username": "protect-admin", "unifi_password_saved": True,
+        }
+        self.runtimes = {"11111111-aaaa": Runtime(), "22222222-bbbb": Runtime("stopped", "")}
+        self.logs = []
+
+    def cameras(self):
+        return list(self.config["cameras"])
+
+    def build_expiry(self):
+        return {"channel": "alpha"}
+
+    def state(self, include_logs=False):
+        return {"cameras": []}
+
+
+def write_log(lines):
+    with open(app_core.log_path(), "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
+class ScrubTextTests(unittest.TestCase):
+    def gone(self, text, *secrets):
+        out = scrub_text(text)
+        for secret in secrets:
+            self.assertNotIn(secret, out, f"{secret!r} leaked in {out!r}")
+        return out
+
+    def test_ipv4_private_and_public(self):
+        out = self.gone("a 10.0.0.200 b 192.168.1.50, c 172.20.5.9. d 8.8.8.8 e 203.0.113.77;", "10.0.0.200", "192.168.1.50",
+                        "172.20.5.9", "8.8.8.8", "203.0.113.77")
+        self.assertEqual(out.count("[REDACTED_IP]"), 5)
+
+    def test_loopback_and_unspecified_kept(self):
+        self.assertEqual(scrub_text("bind 127.0.0.1 and 0.0.0.0 ok"), "bind 127.0.0.1 and 0.0.0.0 ok")
+
+    def test_not_an_ip(self):
+        self.assertEqual(scrub_text("ffmpeg 6.1.1 build 1.2.3.4.5 at 12:34:56"), "ffmpeg 6.1.1 build 1.2.3.4.5 at 12:34:56")
+
+    def test_ipv6(self):
+        self.gone("link fe80::1ab:2cd and 2001:db8:85a3::8a2e:370:7334", "fe80::1ab", "2001:db8")
+        self.assertIn("::1", scrub_text("loopback ::1"))
+
+    def test_rtsp_credentials(self):
+        out = self.gone("opened rtsp://admin:hunter2@10.0.0.50:8600/live ok", "hunter2", "admin:", "10.0.0.50")
+        self.assertIn("[REDACTED_URL]", out)
+
+    def test_https_credentials_even_on_allowed_hosts(self):
+        out = self.gone("clone https://bob:ghp_secretpw@github.com/funnelcloudservices/browser2onvif.git", "ghp_secretpw", "bob:")
+        self.assertIn("[REDACTED", out)
+
+    def test_bearer_and_token_headers(self):
+        self.gone("Authorization: Bearer supersecret", "supersecret")
+        self.gone("authorization: Basic YWRtaW46aHVudGVyMg==", "YWRtaW46")
+        self.gone("X-B2O-Token: tok-1234567890abcdef", "tok-1234567890abcdef")
+        self.gone("X-Auth-Token: tok-1234567890abcdef", "tok-1234567890abcdef")
+        self.gone("Cookie: sid=abc123; theme=dark", "abc123")
+
+    def test_query_params(self):
+        out = self.gone("GET /x?token=abc123&password=xyz&api_key=k1&apikey=k2&key=k3&passwd=p4&secret=s5&auth=a6&session=s7&cookie=c8&ok=1",
+                        "abc123", "xyz", "k1", "k2", "k3", "p4", "s5", "a6", "s7", "c8")
+        self.assertIn("ok=1", out)
+        self.assertIn("token=[REDACTED]", out)
+
+    def test_json_style_secrets(self):
+        self.gone('{"password": "hunter2", "api_key": "k-77"}', "hunter2", "k-77")
+
+    def test_camera_urls_redacted_but_project_links_kept(self):
+        out = self.gone("loading https://cams.example.org/live?x=1 and http://192.168.1.50/stream", "cams.example.org", "192.168.1.50")
+        self.assertEqual(out.count("[REDACTED_URL]"), 2)
+        for keep in ("https://github.com/funnelcloudservices/browser2onvif/issues/new", "https://browser2onvif.com/",
+                     "https://www.browser2onvif.com/docs", "http://localhost:8090/", "http://127.0.0.1:8090/x"):
+            self.assertEqual(scrub_text("see " + keep), "see " + keep)
+        self.assertIn("[REDACTED_URL]", scrub_text("https://github.com.evil.example/funnelcloudservices/browser2onvif"))
+        self.assertIn("[REDACTED_URL]", scrub_text("https://github.com/someoneelse/repo"))
+
+    def test_trailing_punctuation_after_url(self):
+        self.assertEqual(scrub_text("fetch http://cam.example.org/a."), "fetch [REDACTED_URL].")
+
+    def test_home_directories(self):
+        out = self.gone("/Users/mattking/Documents/x.json", "mattking")
+        self.assertIn("/Users/[REDACTED]/Documents", out)
+        out = self.gone(r"C:\Users\jdoe\AppData\Local\b2o", "jdoe")
+        self.assertIn("AppData", out)
+        self.assertIn(r"C:\Users\[REDACTED]\AppData", out)
+        self.gone("cwd /home/jdoe/.config", "jdoe")
+        self.gone("C:/Users/jdoe/x", "jdoe")
+        self.assertEqual(scrub_text("/Users/[REDACTED]/x"), "/Users/[REDACTED]/x")   # idempotent
+
+    def test_email_and_mac(self):
+        out = self.gone("contact user@example.com mac AA:BB:CC:DD:EE:FF and aa-bb-cc-dd-ee-0f", "user@example.com", "AA:BB:CC", "aa-bb-cc")
+        self.assertIn("[REDACTED_EMAIL]", out)
+        self.assertEqual(out.count("[REDACTED_MAC]"), 2)
+
+    def test_terms_replace_camera_names(self):
+        out = scrub_text("Front Porch Cam: encoding with libx264.", {"Front Porch Cam": "cam_1"})
+        self.assertEqual(out, "cam_1: encoding with libx264.")
+
+    def test_everything_at_once_and_idempotent(self):
+        blob = ("rtsp://admin:hunter2@10.0.0.50:8600/live Authorization: Bearer supersecret ?token=abc123&password=xyz "
+                "/Users/mattking/Documents/x C:\\Users\\jdoe\\AppData\\y user@example.com AA:BB:CC:DD:EE:FF 192.168.1.50 8.8.8.8")
+        out = self.gone(blob, *SECRETS[:11])
+        self.assertEqual(scrub_text(out), out)
+
+
+class DiagnosticsDataTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ctl = FakeController()
+        write_log([f"line {i}" for i in range(400)] + ["Front Porch Cam: encoding with h264_videotoolbox.", "Garage Window: capturing 'Quarterly Budget - mattking'",
+                   "rtsp://admin:hunter2@10.0.0.50:8600/live", "Authorization: Bearer supersecret",
+                   "GET /x?token=abc123&password=xyz from 192.168.1.50", "/Users/mattking/Documents/x user@example.com AA:BB:CC:DD:EE:FF",
+                   r"C:\Users\jdoe\AppData\Local\x 8.8.8.8 10.0.0.200 hostname-check"])
+
+    def test_summary_fields(self):
+        info = diagnostics.summary(self.ctl)
+        for key in ("app_version", "os", "os_release", "arch", "python_version", "docker_mode", "ffmpeg_version", "encoders",
+                    "camera_count", "running_cameras", "source_types", "uptime_seconds", "github_issue_url"):
+            self.assertIn(key, info)
+        self.assertEqual(info["camera_count"], 2)
+        self.assertEqual(info["running_cameras"], 1)
+        self.assertEqual(info["source_types"], {"webpage": 1, "window": 1})
+        self.assertIsInstance(info["uptime_seconds"], int)
+        self.assertIsInstance(info["docker_mode"], bool)
+        self.assertEqual(info["encoders_in_use"], ["h264_videotoolbox"])
+
+    def test_issue_url_well_formed_and_clean(self):
+        url = diagnostics.summary(self.ctl)["github_issue_url"]
+        parsed = urlparse(url)
+        self.assertEqual((parsed.scheme, parsed.netloc, parsed.path), ("https", "github.com", "/funnelcloudservices/browser2onvif/issues/new"))
+        query = parse_qs(parsed.query)
+        self.assertEqual(set(query), {"title", "body"})
+        body = query["body"][0]
+        for needle in ("Steps to reproduce", "Expected", "Actual", "attach your scrubbed diagnostics .zip", "Browser2ONVIF:", "OS:",
+                       "Mode:", "Encoder:", "Cameras: 2 (1 running)"):
+            self.assertIn(needle, body)
+        self.assertLess(len(url), 6000)
+        for secret in SECRETS + ["Front Porch", "Garage Window", "SecretApp", "cams.example.org", "protect-admin"]:
+            self.assertNotIn(secret, url + body)
+
+    def test_zip_contents_and_no_leaks(self):
+        data, filename = diagnostics.build_diagnostics_zip(self.ctl)
+        self.assertRegex(filename, r"^browser2onvif-diagnostics-\d{8}-\d{6}\.zip$")
+        archive = zipfile.ZipFile(io.BytesIO(data))
+        self.assertIsNone(archive.testzip())
+        self.assertEqual(sorted(archive.namelist()), ["README.txt", "logs.txt", "system.json"])
+        texts = {name: archive.read(name).decode("utf-8") for name in archive.namelist()}
+        report = json.loads(texts["system.json"])
+        self.assertEqual(sorted(report["cameras"]), ["cam_1", "cam_2"])
+        self.assertEqual(report["cameras"]["cam_1"]["source_type"], "webpage")
+        self.assertEqual(report["cameras"]["cam_1"]["resolution"], f"{camera.WIDTH}x{camera.HEIGHT}")
+        self.assertEqual(report["cameras"]["cam_1"]["encoder"], "h264_videotoolbox")
+        self.assertEqual(report["cameras"]["cam_1"]["state"], "running")
+        self.assertEqual(report["cameras"]["cam_2"]["source_type"], "window")
+        self.assertEqual(report["camera_count"], 2)
+        self.assertNotIn("github_issue_url", report)
+        self.assertIn("never sent", texts["README.txt"].lower().replace("not sent anywhere", "never sent"))
+        everything = "\n".join(texts.values())
+        leaks = SECRETS + ["Front Porch", "Garage Window", "SecretApp", "Quarterly Budget", "com.secret.app", "cams.example.org",
+                           "protect-admin", "rtsp://", "Bearer"]
+        for secret in leaks:
+            self.assertNotIn(secret, everything, f"{secret!r} leaked into the diagnostics zip")
+        self.assertIsNone(re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", everything.replace("127.0.0.1", "").replace("0.0.0.0", "")
+                                    .replace(report["python_version"], "").replace(report["app_version"], "").replace(report["os_release"], "")
+                                    .replace(report["ffmpeg_version"] or "-", "")))
+        self.assertIn("cam_1: encoding with h264_videotoolbox.", texts["logs.txt"])
+        self.assertLessEqual(len(texts["logs.txt"].splitlines()), diagnostics.LOG_LINES)
+        self.assertIn("hostname-check", texts["logs.txt"])
+        self.assertNotIn("line 50\n", texts["logs.txt"])
+
+    def test_cameras_json_untouched(self):
+        before = os.path.exists(app_core.config_path())
+        diagnostics.build_diagnostics_zip(self.ctl)
+        self.assertEqual(os.path.exists(app_core.config_path()), before)
+
+    def test_save_diagnostics_zip(self):
+        folder = tempfile.mkdtemp(prefix="b2o-dl-")
+        path = diagnostics.save_diagnostics_zip(self.ctl, folder)
+        self.assertTrue(path.startswith(folder) and path.endswith(".zip"))
+        self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+        self.assertIn("system.json", zipfile.ZipFile(path).namelist())
+
+
+class DiagnosticsHttpTests(unittest.TestCase):
+    TOKEN = "tok-" + "x" * 28
+
+    def serve(self, remote=False):
+        class H(ui_server.Handler):
+            pass
+        H.controller, H.token, H.remote, H.password, H.username = DiagnosticsDataTests.ctl, self.TOKEN, remote, "", "admin"
+        H.allowed_hosts, H._failures = (), {}
+        server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        server.daemon_threads = True
+        H.port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return H.port
+
+    def get(self, port, path, token=True, method="GET", extra=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        headers = {"Host": f"127.0.0.1:{port}"}
+        if token:
+            headers["X-Auth-Token"] = self.TOKEN
+        headers.update(extra or {})
+        conn.request(method, path, body=b"{}" if method == "POST" else None, headers=headers)
+        response = conn.getresponse()
+        body = response.read()
+        conn.close()
+        return response.status, body, response
+
+    def test_endpoints_need_the_token(self):
+        for remote in (False, True):   # desktop (loopback) and Docker (LAN token) auth
+            port = self.serve(remote=remote)
+            for path in ("/api/diagnostics", "/api/diagnostics/export"):
+                self.assertEqual(self.get(port, path, token=False)[0], 401, f"{path} remote={remote}")
+                self.assertEqual(self.get(port, path, extra={"X-Auth-Token": "wrong-token-wrong-token"})[0], 401)
+            self.assertEqual(self.get(port, "/api/diagnostics/save", token=False, method="POST")[0], 401)
+
+    def test_bad_host_and_cross_origin_blocked(self):
+        port = self.serve()
+        self.assertEqual(self.get(port, "/api/diagnostics", extra={"Host": "evil.example.com"})[0], 403)
+        self.assertEqual(self.get(port, "/api/diagnostics/export", extra={"Origin": "http://evil.example.com"})[0], 403)
+
+    def test_api_diagnostics(self):
+        port = self.serve()
+        status, body, response = self.get(port, "/api/diagnostics")
+        self.assertEqual(status, 200)
+        self.assertIn("application/json", response.getheader("Content-Type"))
+        info = json.loads(body)
+        self.assertEqual(info["camera_count"], 2)
+        parsed = urlparse(info["github_issue_url"])
+        self.assertEqual((parsed.netloc, parsed.path), ("github.com", "/funnelcloudservices/browser2onvif/issues/new"))
+        for secret in SECRETS + ["Front Porch", "cams.example.org"]:
+            self.assertNotIn(secret, body.decode() + info["github_issue_url"])
+
+    def test_api_diagnostics_export(self):
+        port = self.serve()
+        status, body, response = self.get(port, "/api/diagnostics/export")
+        self.assertEqual(status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "application/zip")
+        self.assertRegex(response.getheader("Content-Disposition"),
+                         r'^attachment; filename="browser2onvif-diagnostics-\d{8}-\d{6}\.zip"$')
+        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+        archive = zipfile.ZipFile(io.BytesIO(body))
+        self.assertEqual(sorted(archive.namelist()), ["README.txt", "logs.txt", "system.json"])
+        joined = "".join(archive.read(n).decode() for n in archive.namelist())
+        for secret in SECRETS + ["Front Porch", "cams.example.org"]:
+            self.assertNotIn(secret, joined)
+
+    def test_save_is_refused_on_headless_linux(self):
+        port = self.serve(remote=True)
+        old = platform_compat.DOCKER_OVERRIDE, platform_compat.OVERRIDE
+        platform_compat.DOCKER_OVERRIDE, platform_compat.OVERRIDE = True, "linux"
+        try:
+            self.assertEqual(self.get(port, "/api/diagnostics/save", method="POST")[0], 400)
+        finally:
+            platform_compat.DOCKER_OVERRIDE, platform_compat.OVERRIDE = old
+
+
+class UiAndPackagingTests(unittest.TestCase):
+    def read(self, *parts):
+        with open(os.path.join(ROOT, *parts), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_ui_wiring(self):
+        html, js, css = self.read("ui", "index.html"), self.read("ui", "app.js"), self.read("ui", "styles.css")
+        for needle in ("Diagnostics &amp; Support", 'id="diagDownload"', 'id="diagReport"', "Download Diagnostics (.zip)",
+                       "Report Issue on GitHub", "nothing is ever sent automatically", "scrubbed out so you can inspect the zip"):
+            self.assertIn(needle, html)
+        for needle in ("/api/diagnostics/export", "/api/diagnostics'", "X-Auth-Token", "noopener noreferrer", "wireDiagnostics()"):
+            self.assertIn(needle, js)
+        self.assertIn(".diagnostics-panel", css)
+
+    def test_shipped_in_every_build(self):
+        self.assertRegex(self.read("build_app.sh"), r"(?m)^PY_FILES=\(.*\bdiagnostics\.py\b")
+        self.assertIn('"diagnostics"', self.read("windows", "build_win.ps1"))
+        self.assertIn("tests/test_diagnostics.py", self.read(".github", "workflows", "build-release.yml"))
+
+    def test_no_network_imports(self):
+        source = self.read("diagnostics.py")
+        for banned in ("import requests", "urllib.request", "http.client", "import socket\nimport socketserver", "urlopen", ".connect("):
+            self.assertNotIn(banned, source, "diagnostics.py must never talk to the network")
+
+    @unittest.skipUnless(subprocess.run(["which", "node"], capture_output=True).returncode == 0, "node not installed")
+    def test_app_js_syntax(self):
+        self.assertEqual(subprocess.run(["node", "--check", os.path.join(ROOT, "ui", "app.js")], capture_output=True).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
