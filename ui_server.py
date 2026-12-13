@@ -66,6 +66,7 @@ STATIC = {
 }
 OVERLAY_ASSET_PATH = re.compile(r"^/api/overlays/assets/([^/]{1,120})$")
 OVERLAY_UPLOAD_LIMIT = 8 * 1024 * 1024   # JSON body with a base64 image of up to overlays.ASSET_MAX_BYTES
+ADOPT_CAMERA_PATH = re.compile(r"^/api/cameras/([0-9a-fA-F-]{8,64})/adopt-unifi$")
 CAMERA_PATH = re.compile(r"^/api/cameras/([0-9a-fA-F-]{8,64})(?:/(start|stop|restart|snapshot))?$")
 ACTIVE = ("starting", "running")
 SOURCE_LABEL = {"webpage": "Webpage", "window": "App Window", "display": "Display"}
@@ -806,6 +807,55 @@ class Controller:
         self.unifi_result = {"message": message, "ok": ok, "at": time.time()}
         self.log(message)
         return self.unifi_result
+
+    def _unifi_login(self):
+        host = self.config.get("unifi_host", "")
+        username = self.config.get("unifi_username", "")
+        password = unifi.load_secret(unifi.PASSWORD_ACCOUNT) if self.config.get("unifi_password_saved") else ""
+        return host, username, password
+
+    def _adopt_targets(self, only_id=None):
+        """Running cameras with their live 'ip:onvif_port' and the ONVIF login Protect must use."""
+        user, password, _require = onvif_credentials.effective(self.config)
+        if password is None:
+            raise RuntimeError("The saved ONVIF password could not be read from the Keychain, so Protect cannot be given it. "
+                               "Set the ONVIF password again in Settings.")
+        targets = []
+        for spec in self.cameras():
+            if only_id is not None and spec["id"] != only_id:
+                continue
+            runtime = self.runtimes.get(spec["id"])
+            if not (runtime and runtime.state == "running" and runtime.advertised_ip and runtime.onvif_port):
+                continue
+            targets.append({"id": spec["id"], "name": spec.get("name") or "Camera",
+                            "host": f"{runtime.advertised_ip}:{runtime.onvif_port}",
+                            "shared_ip": not runtime.owns_alias, "username": user, "password": password})
+        return targets
+
+    def adopt_unifi_camera(self, camera_id):
+        if not any(spec["id"] == camera_id for spec in self.cameras()):
+            raise LookupError("That camera no longer exists.")
+        targets = self._adopt_targets(camera_id)
+        if not targets:
+            raise ValueError("Start the camera first so it has a live IP and ONVIF port.")
+        target = targets[0]
+        host, username, password = self._unifi_login()
+        result = unifi.adopt_camera(host, username, password, target["host"], target["username"],
+                                    target["password"], target["name"])
+        self.log(f"Adopt in Protect, {target['name']} ({target['host']}): {result['message']}")
+        return {"ok": bool(result["ok"]), "already_adopted": bool(result.get("already_adopted")),
+                "needs_login": bool(result.get("needs_login")), "message": result["message"], "host": target["host"]}
+
+    def adopt_unifi_all(self):
+        targets = self._adopt_targets()
+        if not targets:
+            raise ValueError("Start at least one camera first.")
+        host, username, password = self._unifi_login()
+        result = unifi.adopt_many(host, username, password, targets)
+        self.log(f"Adopt running cameras in Protect: {result['message']}")
+        self.unifi_result = {"message": result["message"], "ok": bool(result["ok"]), "at": time.time()}
+        return {key: result.get(key) for key in ("ok", "adopted", "already_adopted", "failed", "results", "message", "needs_login")}
+
 
     def reset_unifi_pin(self, body):
         """Forget the pinned console certificate. Only runs on an explicit request from the UI."""
@@ -1636,6 +1686,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, ctl.check_unifi(body))
         if path == "/api/unifi/reset-pin":
             return self._json(200, ctl.reset_unifi_pin(body))
+        if path == "/api/unifi/adopt-all":
+            return self._json(200, ctl.adopt_unifi_all())
+        match = ADOPT_CAMERA_PATH.match(path)
+        if match:
+            return self._json(200, ctl.adopt_unifi_camera(match.group(1)))
         if path == "/api/nvr/blueiris/config":
             return self._json(200, ctl.save_blueiris(body))
         if path == "/api/nvr/blueiris/test":

@@ -214,6 +214,7 @@
         (isActive(cam) ? 'Stopping ' : 'Starting ') + cam.name),
       restart: () => run(() => api('/api/cameras/' + cam.id + '/restart', { method: 'POST' }), 'Restarting ' + cam.name),
       edit: () => openModal(cam),
+      adopt: (button) => adoptCamera(cam, button),
       remove: () => {
         if (!confirm('Remove ' + cam.name + '? Its saved settings will be deleted.')) return;
         run(() => api('/api/cameras/' + cam.id, { method: 'DELETE' }), 'Removed ' + cam.name).then(refresh);
@@ -277,15 +278,18 @@
     const toggle = el('button', 'btn btn-primary toggle-btn');
     const restart = el('button', 'btn btn-ghost restart-btn', 'Restart');
     const edit = el('button', 'btn btn-ghost edit-btn', 'Edit');
+    const adopt = el('button', 'btn btn-ghost adopt-btn', 'Adopt in Protect');
+    adopt.title = 'Add this camera to UniFi Protect by its IP address and ONVIF port';
     const remove = el('button', 'btn btn-ghost btn-danger', 'Remove');
-    [toggle, restart, edit, remove].forEach((b) => { b.type = 'button'; });
+    [toggle, restart, edit, adopt, remove].forEach((b) => { b.type = 'button'; });
     restart.title = 'Stop and start this camera, keeping its address and ports';
     const current = () => state.cameras.find((c) => c.id === cam.id) || cam;
     toggle.addEventListener('click', () => cameraActions(current()).toggle());
     restart.addEventListener('click', () => cameraActions(current()).restart());
     edit.addEventListener('click', () => cameraActions(current()).edit());
+    adopt.addEventListener('click', () => cameraActions(current()).adopt(adopt));
     remove.addEventListener('click', () => cameraActions(current()).remove());
-    actions.append(toggle, restart, edit, remove);
+    actions.append(toggle, restart, edit, adopt, remove);
 
     body.append(head, meta, page, urls, detail, actions);
     card.append(preview, body);
@@ -331,11 +335,34 @@
     $('.edit-btn', card).disabled = false;   // a running camera can have its resolution / frame rate / fit / overlays edited
     const restartBtn = $('.restart-btn', card);
     restartBtn.hidden = cam.state !== 'running' && cam.state !== 'error';
+    $('.adopt-btn', card).hidden = cam.state !== 'running';
     const preview = $('.card-preview', card);
     preview.classList.toggle('is-live', cam.state === 'running');
     if (cam.state !== 'running') {
       preview.classList.remove('has-frame');
       $('.offline-text', card).textContent = cam.state === 'starting' ? 'Starting\u2026' : cam.state === 'error' ? 'Reconnecting\u2026' : 'Offline';
+    }
+  }
+
+  // One-click "Adopt in Protect": adds the running camera to UniFi Protect by ip:onvif_port.
+  async function adoptCamera(cam, button) {
+    if (button) { button.disabled = true; button.dataset.label = button.textContent; button.textContent = 'Adopting…'; }
+    try {
+      const result = await api('/api/cameras/' + cam.id + '/adopt-unifi', { method: 'POST' });
+      if (result.needs_login) {
+        toast('Add your local UniFi username and password first', 'error');
+        showView('nvrs');
+        setNvrTab('unifi');
+        showUnifiResult(result.message, false);
+      } else if (!result.ok) {
+        toast(result.message, 'error');
+      } else {
+        toast(result.already_adopted ? 'Already in UniFi Protect' : 'Adopted in UniFi Protect');
+      }
+    } catch (err) {
+      toast(err.message || String(err), 'error');
+    } finally {
+      if (button) { button.disabled = false; button.textContent = button.dataset.label || 'Adopt in Protect'; }
     }
   }
 
@@ -1140,11 +1167,49 @@
     };
   }
 
-  function showUnifiResult(message, ok) {
+  function showUnifiResult(message, ok, rows) {
     const banner = $('#unifiResult');
     banner.textContent = message;
     banner.className = 'banner ' + (ok ? 'ok' : 'error');
+    if (rows && rows.length) {
+      const list = el('ul', 'adopt-results');
+      rows.forEach((row) => {
+        const item = el('li', row.ok ? 'ok' : 'error');
+        item.textContent = (row.ok ? (row.already_adopted ? '✓ ' : '✓ ') : '✗ ') + row.message;
+        list.append(item);
+      });
+      banner.append(list);
+    }
     banner.hidden = false;
+  }
+
+  async function adoptAllUnifi() {
+    const button = $('#unifiAdoptAll');
+    button.disabled = true;
+    const original = button.textContent;
+    button.textContent = 'Adopting…';
+    const banner = $('#unifiResult');
+    banner.textContent = 'Adopting running cameras in UniFi Protect…';
+    banner.className = 'banner pending';
+    banner.hidden = false;
+    try {
+      if (unifiDirty || $('#unifiPassword').value || $('#unifiKey').value) {
+        await api('/api/unifi/save', { method: 'POST', body: unifiBody() });   // use what was just typed
+        resetSecretFields();
+        $('#unifiPassword').value = '';
+        $('#unifiKey').value = '';
+        unifiDirty = false;
+      }
+      const result = await api('/api/unifi/adopt-all', { method: 'POST' });
+      showUnifiResult(result.message, result.ok, result.results);
+      if (result.ok) toast(result.adopted ? 'Adopted in UniFi Protect' : 'Already in UniFi Protect');
+    } catch (err) {
+      showUnifiResult(err.message, false);
+    } finally {
+      button.disabled = false;
+      button.textContent = original;
+      refresh();
+    }
   }
 
   async function saveUnifi(event) {
@@ -2231,6 +2296,7 @@
       $(sel).addEventListener('change', () => { unifiDirty = true; });
     });
     $('#unifiCheck').addEventListener('click', checkUnifi);
+    $('#unifiAdoptAll').addEventListener('click', adoptAllUnifi);
     $('#unifiResetPin').addEventListener('click', resetUnifiPin);
 
     $$('[data-nvr-tab]').forEach((b) => b.addEventListener('click', () => { setNvrTab(b.dataset.nvrTab); saveUiState({ nvr_tab: nvr.tab }); }));

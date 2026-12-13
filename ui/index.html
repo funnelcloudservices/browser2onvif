@@ -121,9 +121,11 @@
           <div class="form-actions">
             <button type="submit" id="unifiSave" class="btn btn-secondary">Save</button>
             <button type="button" id="unifiCheck" class="btn btn-primary">Test Connection</button>
+            <button type="button" id="unifiAdoptAll" class="btn btn-primary" title="Add every running camera to UniFi Protect by its IP address and ONVIF port">Adopt Running Cameras</button>
             <button type="button" id="unifiResetPin" class="btn btn-secondary" title="Forget the console's pinned HTTPS certificate">Reset Pinned Certificate</button>
           </div>
           <p class="hint">Consoles use a self-signed HTTPS certificate. The first one Browser2ONVIF sees is pinned, and nothing is sent if it later changes. Reset the pin only if you replaced the console or its certificate.</p>
+          <p class="hint">Uses your local UniFi admin login to add running cameras directly by IP:port — useful when Protect only auto-discovers one camera on the same computer.</p>
           <div id="unifiResult" class="banner" hidden></div>
         </form>
         </div>

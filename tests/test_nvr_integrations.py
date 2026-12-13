@@ -555,7 +555,7 @@ ok(not re.search(r"""['"]<\w+""", nvr_js), "NVR code contains no HTML string lit
 ok("password" in nvr_js and "biBody" in nvr_js and "localStorage" not in nvr_js and "sessionStorage" not in nvr_js, "the password is only sent in a request body, never stored in the browser")
 ok(not re.search(r"console\.\w+\(", nvr_js), "NVR code never writes to the console")
 ok("api('/api/nvr/blueiris/test'" in nvr_js and "api('/api/nvr/blueiris/config'" in nvr_js and "api('/api/nvr/configs'" in nvr_js, "UI is wired to the new endpoints")
-ok(js.count("/api/unifi/") == 3, "UI still calls the three UniFi endpoints")
+ok(all("/api/unifi/" + e in js for e in ("save", "check", "reset-pin", "adopt-all")), "UI still calls the UniFi endpoints (save, check, reset-pin, adopt-all)")
 mark = css.index("NVRs: Blue Iris + generic ONVIF/RTSP")
 block = css[mark:]
 root_vars = set(re.findall(r"(--[\w-]+):", css[:css.index("* { box-sizing")]))

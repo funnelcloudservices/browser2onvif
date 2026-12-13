@@ -320,7 +320,7 @@ def _login(base, username, password, context):
     )
     try:
         with context.open(request, timeout=8) as response:
-            csrf = response.headers.get("X-CSRF-Token") or response.headers.get("x-csrf-token") or ""
+            csrf = (response.headers.get("X-CSRF-Token") or response.headers.get("X-Updated-CSRF-Token") or "")
             getter = getattr(response.headers, "get_all", None)
             raw_cookies = getter("Set-Cookie") if getter else [response.headers.get("Set-Cookie") or ""]
             body = response.read(2_000_000)
@@ -435,3 +435,194 @@ def _redact(text, secret):
     if secret and secret in text:
         return text.replace(secret, "••••")
     return text
+
+# ---------------------------------------------------------------- adopt third-party ONVIF cameras
+# Protect's own discovery (WS-Discovery) can list only one camera per computer MAC address, so extra
+# Browser2ONVIF cameras that share this Mac's network card never show up. Protect's local API can adopt
+# an ONVIF camera directly by "ip:port", which skips discovery altogether. This needs a LOCAL UniFi user
+# (a login session plus CSRF token); an integration API key is read-only and cannot adopt.
+
+ADOPT_PATH = "/proxy/protect/api/third-party-cameras/adopt"
+BOOTSTRAP_PATH = "/proxy/protect/api/bootstrap"
+NEEDS_LOCAL_LOGIN = (
+    "Local UniFi username and password are required to adopt cameras (API keys are read-only for adoption). "
+    "Add them in UniFi settings and try again."
+)
+_HOST_KEYS = ("host", "connectionHost", "ip", "ipAddress", "lastKnownHost", "lastKnownIp")
+
+
+def _redact_all(text, secrets):
+    for secret in secrets or ():
+        text = _redact(text, secret)
+    return text
+
+
+def _post_json(url, payload, context, session=None, secrets=()):
+    """POST JSON with the session cookie and CSRF token. Returns (status, data, error); status 0 = no answer."""
+    headers = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "Browser2ONVIF"}
+    if session:
+        headers["Cookie"] = session["cookie"]
+        if session.get("csrf"):
+            headers["X-CSRF-Token"] = session["csrf"]
+    request = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+
+    def keep_csrf(message_headers):
+        fresh = message_headers.get("X-Updated-CSRF-Token") if message_headers else ""
+        if session is not None and fresh:
+            session["csrf"] = fresh
+
+    try:
+        with context.open(request, timeout=15) as response:
+            body = response.read(2_000_000)
+            keep_csrf(response.headers)
+            status = getattr(response, "status", None) or response.getcode()
+    except urllib.error.HTTPError as error:
+        keep_csrf(error.headers)
+        try:
+            data = json.loads(error.read().decode("utf-8"))
+        except (UnicodeError, ValueError, OSError):
+            data = None
+        return error.code, data if isinstance(data, dict) else None, _http_failure(error, list(secrets))
+    except Exception as error:
+        return 0, None, _redact_all(_describe(error), secrets)
+    try:
+        data = json.loads(body.decode("utf-8")) if body else None
+    except (UnicodeError, ValueError):
+        data = None
+    return status, data if isinstance(data, dict) else None, ""
+
+
+def _host_only(value):
+    """'192.168.1.50:8101' or a URL -> '192.168.1.50' (lowercase)."""
+    text = str(value or "").strip().lower()
+    if "://" in text:
+        text = urllib.parse.urlsplit(text).netloc
+    if text.startswith("["):
+        return text[1:].split("]", 1)[0]
+    return text.split(":", 1)[0] if text.count(":") <= 1 else text
+
+
+def _adopted_hosts(bootstrap):
+    """Addresses of the cameras Protect already has, as 'ip' and (when Protect shows one) 'ip:port'."""
+    rows = bootstrap.get("cameras") if isinstance(bootstrap, dict) else None
+    found = set()
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        for key in _HOST_KEYS:
+            value = row.get(key)
+            if isinstance(value, str) and value.strip():
+                text = value.strip().lower()
+                found.add(_host_only(text))
+                if "://" not in text and text.count(":") == 1:
+                    found.add(text)
+    return found
+
+
+def _already_in(adopted, camera_host, shared=False):
+    key = str(camera_host).strip().lower()
+    if key in adopted:
+        return True
+    # A bare address only proves the camera is there when no other camera shares that address.
+    return not shared and _host_only(key) in adopted and not any(
+        item.startswith(_host_only(key) + ":") for item in adopted)
+
+
+def _label(target):
+    return str(target.get("name") or target.get("host") or "camera")
+
+
+def _adopt_failure(status, name, camera_host, error):
+    if status == 0:
+        return f"Could not reach UniFi Protect to adopt {name}. {error}".strip()
+    if status == 400:
+        return (f"Protect could not talk to {name} at {camera_host}. Check that the camera is running and that "
+                f"the ONVIF user name and password in Browser2ONVIF settings are right. {error}").strip()
+    if status == 401:
+        return f"UniFi signed us out while adopting {name}. Try again. {error}".strip()
+    if status == 403:
+        return (f"Protect refused to adopt {name}. Either it rejected the ONVIF user name and password, or the "
+                f"UniFi user is not a local admin with Protect access. {error}").strip()
+    if status == 404:
+        return (f"This Protect version has no direct adopt option. In Protect, open Devices, then choose "
+                f"Third-Party Cameras and add {camera_host}. {error}").strip()
+    if status == 409:
+        return f"Protect says {name} is already adopted or its address is in use. {error}".strip()
+    if status >= 500:
+        return f"UniFi Protect had an internal error while adopting {name}. Try again in a minute. {error}".strip()
+    return f"Protect answered {status} while adopting {name}. {error}".strip()
+
+
+def _adopt_one(base, context, session, adopted, target):
+    name = _label(target)
+    camera_host = str(target.get("host") or "").strip()
+    camera_pass = str(target.get("password") or "")
+    if not re.fullmatch(r"[^\s:/]+:\d{1,5}|\[[0-9A-Fa-f:]+\]:\d{1,5}", camera_host):
+        return {"name": name, "host": camera_host, "ok": False, "already_adopted": False,
+                "message": f"{name} needs an address and ONVIF port such as 192.168.1.50:8101."}
+    if _already_in(adopted, camera_host, bool(target.get("shared_ip"))):
+        return {"name": name, "host": camera_host, "ok": True, "already_adopted": True,
+                "message": f"{name} is already in UniFi Protect."}
+    payload = {"host": camera_host, "username": str(target.get("username") or ""), "password": camera_pass}
+    status, _data, error = _post_json(base + ADOPT_PATH, payload, context, session, secrets=(camera_pass,))
+    if status in (200, 201, 204):
+        adopted.add(camera_host.lower())
+        return {"name": name, "host": camera_host, "ok": True, "already_adopted": False,
+                "message": f"Adopted {name} in UniFi Protect."}
+    message = _redact(_adopt_failure(status, name, camera_host, error), camera_pass)
+    return {"name": name, "host": camera_host, "ok": False, "already_adopted": False, "message": message}
+
+
+def _adopt_session(host, username, password):
+    """Validate, pin-check and sign in. Returns (base, context, session, adopted_hosts, error)."""
+    try:
+        base = _base(host)
+    except ValueError as error:
+        return "", None, None, set(), str(error)
+    if not base:
+        return "", None, None, set(), "Enter the UniFi console address first, for example 192.168.1.1."
+    username = (username or "").strip()
+    password = (password or "").strip()
+    if not (username and password):
+        return base, None, None, set(), NEEDS_LOCAL_LOGIN
+    context = _opener(base)
+    session, login_error = _login(base, username, password, context)
+    if session is None:
+        if _PIN_MARK in login_error:
+            return base, context, None, set(), f"UniFi console did not answer at {base}. {login_error}"
+        return base, context, None, set(), f"Could not sign in to UniFi as {username}: {login_error}"
+    bootstrap, _ignored = _get_json(base + BOOTSTRAP_PATH, context, session=session)
+    # Not being able to read the camera list is not fatal: adopting still works, we just cannot pre-check.
+    return base, context, session, _adopted_hosts(bootstrap), ""
+
+
+def adopt_camera(host, username, password, camera_host, camera_user, camera_pass, camera_name=""):
+    """Adopt one ONVIF camera by 'ip:port'. Returns {ok, already_adopted, message}."""
+    base, context, session, adopted, error = _adopt_session(host, username, password)
+    if error:
+        return {"ok": False, "already_adopted": False, "needs_login": error == NEEDS_LOCAL_LOGIN or not base,
+                "message": error}
+    result = _adopt_one(base, context, session, adopted, {
+        "name": camera_name, "host": camera_host, "username": camera_user, "password": camera_pass})
+    return {"ok": result["ok"], "already_adopted": result["already_adopted"], "message": result["message"]}
+
+
+def adopt_many(host, username, password, targets):
+    """Adopt several cameras with ONE sign-in and ONE camera-list read.
+
+    targets: [{"name", "host": "ip:onvif_port", "username", "password"}]. Returns a summary dict."""
+    base, context, session, adopted, error = _adopt_session(host, username, password)
+    if error:
+        return {"ok": False, "adopted": 0, "already_adopted": 0, "failed": 0, "results": [], "message": error,
+                "needs_login": error == NEEDS_LOCAL_LOGIN or not base}
+    results = [_adopt_one(base, context, session, adopted, target) for target in targets]
+    new = sum(1 for r in results if r["ok"] and not r["already_adopted"])
+    already = sum(1 for r in results if r["already_adopted"])
+    failed = sum(1 for r in results if not r["ok"])
+    parts = [f"Adopted {new}", f"already in Protect {already}", f"failed {failed}"]
+    message = ", ".join(parts) + "."
+    if failed:
+        message += " " + " ".join(r["message"] for r in results if not r["ok"])
+    return {"ok": failed == 0 and bool(results), "adopted": new, "already_adopted": already, "failed": failed,
+            "results": results, "message": message}
+
