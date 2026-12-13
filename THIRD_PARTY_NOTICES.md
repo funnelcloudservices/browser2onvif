@@ -39,11 +39,14 @@ which stay under their own licenses. Nothing in the Browser2ONVIF license limits
 | Debian `python:3.12-slim-trixie` base, Python 3.12 | PSF License and the Debian package licenses (`/usr/share/doc/*/copyright` inside the image) | |
 | Chromium (Debian package) | BSD-3-Clause plus its bundled third-party licenses | Renders webpage cameras, headless |
 | FFmpeg (Debian package) | **GPL v2+** (Debian builds it with `--enable-gpl` and libx264) | Runs as a separate program (JPEG in, H.264 out), not linked into Browser2ONVIF. Corresponding source: `apt-get source ffmpeg` or https://sources.debian.org/src/ffmpeg/. You may replace it (mount your own build or set `BROWSER2ONVIF_FFMPEG`). |
+| [Pillow](https://python-pillow.org) (PyPI wheel) | MIT-CMU (HPND); bundled libjpeg-turbo / zlib / libpng / libwebp / FreeType under their own permissive licenses | Draws camera overlays |
 | x264, OpenH264, Mesa VA-API drivers, Intel media driver (amd64), tini, procps, fonts | GPL-2.0+ / BSD-2-Clause / MIT / BSD / GPL-2.0 / OFL and similar | Debian packages; full texts in `/usr/share/doc` |
 
 Only the Docker image contains GPL ffmpeg; the macOS and Windows apps ship the LGPL builds described above.
 
 ## macOS
 
-The macOS app uses only Apple system frameworks (Cocoa, WebKit, ScreenCaptureKit, VideoToolbox, Security) and the
-Python 3 standard library. Google Chrome (webpage cameras) is not included and is licensed by Google.
+The macOS app uses Apple system frameworks (Cocoa, WebKit, ScreenCaptureKit, VideoToolbox, Security), the
+Python 3 standard library and [Pillow](https://python-pillow.org) (MIT-CMU / HPND; the official wheel, which bundles
+libjpeg-turbo, zlib, libpng, libwebp and FreeType under their own permissive licenses) in Contents/Resources/pylib
+for camera overlays. Google Chrome (webpage cameras) is not included and is licensed by Google.

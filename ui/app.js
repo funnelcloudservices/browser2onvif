@@ -515,6 +515,309 @@
     else toast(result.opened_settings ? 'Allow Browser2ONVIF in System Settings, then reopen the app' : 'Allow Browser2ONVIF under Screen Recording, then reopen the app');
   }
 
+  // ---------- camera overlays (clock / date / image) ----------
+  // ovState holds the overlays being edited in the camera modal. Controls update it in place and redraw only the
+  // live preview, so sliders keep focus while dragging; the list is rebuilt only on add / remove / type change.
+  const OV_POSITIONS = [['top-left', 'Top left'], ['top-center', 'Top center'], ['top-right', 'Top right'],
+    ['middle-left', 'Middle left'], ['center', 'Center'], ['middle-right', 'Middle right'],
+    ['bottom-left', 'Bottom left'], ['bottom-center', 'Bottom center'], ['bottom-right', 'Bottom right']];
+  const OV_TYPES = { clock: 'Clock', date: 'Date', datetime: 'Date & Time', image: 'Image / Logo' };
+  const OV_DATE_FORMATS = [['short', 'Dec 13, 2026'], ['numeric', '12/13/2026'], ['iso', '2026-12-13'], ['weekday', 'Sun, Dec 13']];
+  const OV_MAX = 8;
+  const OV_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const OV_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  let ovState = [];
+  let ovAssets = [];
+  let ovTimer = 0;
+  let ovUploadTarget = null;
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const ovAssetUrl = (name) => '/api/overlays/assets/' + encodeURIComponent(name) + '?token=' + encodeURIComponent(token);
+
+  function ovDefaults(type) {
+    const base = { id: 'ov' + Math.random().toString(36).slice(2, 9), enabled: true, type, offset_x: 24, offset_y: 24, opacity: 1 };
+    if (type === 'image') return Object.assign(base, { position: 'top-left', size: 15, asset: ovAssets.length ? ovAssets[0].name : '', opacity: 0.9 });
+    return Object.assign(base, { position: type === 'date' ? 'top-right' : 'bottom-right', size: 32, time_format: '12h', show_seconds: false,
+      date_format: 'short', text_color: '#FFFFFF', bg_pill: true });
+  }
+
+  function ovText(o, now) {
+    const parts = [];
+    if (o.type === 'date' || o.type === 'datetime') {
+      const m = now.getMonth(), d = now.getDate(), y = now.getFullYear();
+      parts.push({ numeric: pad2(m + 1) + '/' + pad2(d) + '/' + y, iso: y + '-' + pad2(m + 1) + '-' + pad2(d),
+        weekday: OV_DAYS[now.getDay()] + ', ' + OV_MONTHS[m] + ' ' + d }[o.date_format] || (OV_MONTHS[m] + ' ' + d + ', ' + y));
+    }
+    if (o.type === 'clock' || o.type === 'datetime') {
+      const h = now.getHours(), sec = o.show_seconds ? ':' + pad2(now.getSeconds()) : '';
+      parts.push(o.time_format === '24h' ? pad2(h) + ':' + pad2(now.getMinutes()) + sec
+        : ((h % 12) || 12) + ':' + pad2(now.getMinutes()) + sec + (h < 12 ? ' AM' : ' PM'));
+    }
+    return parts.join('\u2002');
+  }
+
+  // Same placement rules as overlays.place(): offsets are margins from the anchored edges, centred anchors shift.
+  function ovPlace(node, o, scale) {
+    const [v, h] = o.position === 'center' ? ['middle', 'center'] : o.position.split('-');
+    const ox = o.offset_x * scale, oy = o.offset_y * scale;
+    const tx = h === 'center' ? '-50%' : '0', ty = v === 'middle' ? '-50%' : '0';
+    node.style.left = h === 'left' ? ox + 'px' : h === 'center' ? 'calc(50% + ' + ox + 'px)' : '';
+    node.style.right = h === 'right' ? ox + 'px' : '';
+    node.style.top = v === 'top' ? oy + 'px' : v === 'middle' ? 'calc(50% + ' + oy + 'px)' : '';
+    node.style.bottom = v === 'bottom' ? oy + 'px' : '';
+    node.style.transform = 'translate(' + tx + ', ' + ty + ')';
+  }
+
+  function renderOvPreview() {
+    const box = $('#ovPreview');
+    if (!box) return;
+    box.hidden = !ovState.length;
+    box.querySelectorAll('.ov-item-prev').forEach((n) => n.remove());
+    if (!ovState.length) return;
+    const width = box.clientWidth || 520;
+    const scale = (width * 9 / 16) / 720;   // overlay sizes are defined at 720p
+    const now = new Date();
+    for (const o of ovState) {
+      if (!o.enabled) continue;
+      const node = el('div', 'ov-item-prev');
+      node.style.opacity = String(o.opacity);
+      if (o.type === 'image') {
+        if (!o.asset) continue;
+        const img = document.createElement('img');
+        img.alt = '';
+        img.src = ovAssetUrl(o.asset);
+        node.append(img);
+        node.style.width = o.size + '%';
+      } else {
+        const px = Math.max(6, o.size * scale);
+        node.textContent = ovText(o, now);
+        node.style.fontSize = px + 'px';
+        node.style.color = o.text_color;
+        if (o.bg_pill) {
+          node.classList.add('pill');
+          node.style.background = 'rgba(0, 0, 0, 0.45)';   // same dark pill the server draws
+          node.style.padding = (px * 0.22) + 'px ' + (px * 0.45) + 'px';
+          node.style.borderRadius = (px * 0.6) + 'px';
+        } else node.classList.add('shadow');
+      }
+      ovPlace(node, o, scale);
+      box.append(node);
+    }
+  }
+
+  function ovControl(label, input, wide) {
+    const wrap = el('label', 'ov-ctl' + (wide ? ' wide' : ''));
+    const head = el('span', '', label);
+    wrap.append(head, input);
+    return wrap;
+  }
+
+  function ovSelect(options, value, onChange) {
+    const s = el('select', 'select');
+    for (const [v, t] of options) { const opt = el('option', '', t); opt.value = v; s.append(opt); }
+    s.value = value;
+    s.addEventListener('change', () => onChange(s.value));
+    return s;
+  }
+
+  function ovRange(min, max, value, fmt, onInput) {
+    const wrap = el('div', 'ov-pair');
+    const r = document.createElement('input');
+    r.type = 'range'; r.min = String(min); r.max = String(max); r.value = String(value);
+    const out = el('span', 'ov-readout', fmt(value));
+    out.style.flex = '0 0 46px';
+    out.style.textAlign = 'right';
+    r.addEventListener('input', () => { const n = parseInt(r.value, 10); out.textContent = fmt(n); onInput(n); });
+    wrap.append(r, out);
+    return wrap;
+  }
+
+  function ovNumber(value, onInput) {
+    const n = document.createElement('input');
+    n.type = 'number'; n.min = '-1000'; n.max = '1000'; n.step = '1'; n.value = String(value);
+    n.addEventListener('input', () => { const v = parseInt(n.value, 10); onInput(Number.isFinite(v) ? Math.max(-1000, Math.min(1000, v)) : 0); });
+    return n;
+  }
+
+  function ovCheck(label, checked, onChange) {
+    const wrap = el('label', 'ov-check');
+    const c = document.createElement('input');
+    c.type = 'checkbox'; c.checked = !!checked;
+    c.addEventListener('change', () => onChange(c.checked));
+    wrap.append(c, document.createTextNode(label));
+    return wrap;
+  }
+
+  function ovCard(o, index) {
+    const card = el('div', 'ov-card' + (o.enabled ? '' : ' off'));
+    const head = el('div', 'ov-card-head');
+    const typeSel = ovSelect(Object.entries(OV_TYPES), o.type, (t) => {
+      const fresh = ovDefaults(t);
+      fresh.id = o.id; fresh.position = o.position; fresh.offset_x = o.offset_x; fresh.offset_y = o.offset_y;
+      ovState[index] = fresh;
+      renderOvList();
+    });
+    typeSel.setAttribute('aria-label', 'Overlay type');
+    typeSel.style.width = '150px';
+    const title = el('span', 'ov-card-title', 'Overlay ' + (index + 1));
+    const sw = el('label', 'switch');
+    const en = document.createElement('input');
+    en.type = 'checkbox'; en.checked = o.enabled; en.setAttribute('aria-label', 'Overlay enabled');
+    en.addEventListener('change', () => { o.enabled = en.checked; card.classList.toggle('off', !o.enabled); renderOvPreview(); });
+    sw.append(en, el('span', 'slider'));
+    const rm = el('button', 'ov-remove', 'Remove');
+    rm.type = 'button';
+    rm.addEventListener('click', () => { ovState.splice(index, 1); renderOvList(); });
+    head.append(title, typeSel, sw, rm);
+    card.append(head);
+
+    const grid = el('div', 'ov-grid');
+    // Position: 9-point grid + dropdown, kept in sync.
+    const posRow = el('div', 'ov-pos-row');
+    const posGrid = el('div', 'ov-pos-grid');
+    const posSel = ovSelect(OV_POSITIONS, o.position, (p) => setPos(p));
+    const setPos = (p) => {
+      o.position = p; posSel.value = p;
+      posGrid.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.pos === p));
+      renderOvPreview();
+    };
+    for (const [p, label] of OV_POSITIONS) {
+      const b = el('button');
+      b.type = 'button'; b.dataset.pos = p; b.title = label; b.setAttribute('aria-label', label);
+      b.classList.toggle('active', p === o.position);
+      b.addEventListener('click', () => setPos(p));
+      posGrid.append(b);
+    }
+    posRow.append(posGrid, posSel);
+    grid.append(ovControl('Position', posRow, true));
+    const offs = el('div', 'ov-pair');
+    offs.append(ovNumber(o.offset_x, (v) => { o.offset_x = v; renderOvPreview(); }),
+      ovNumber(o.offset_y, (v) => { o.offset_y = v; renderOvPreview(); }));
+    grid.append(ovControl('Offset X / Y (px at 720p)', offs));
+    grid.append(ovControl('Opacity', ovRange(5, 100, Math.round(o.opacity * 100), (n) => n + '%', (n) => { o.opacity = n / 100; renderOvPreview(); })));
+    if (o.type === 'image') {
+      grid.append(ovControl('Size (width of frame)', ovRange(3, 60, o.size, (n) => n + '%', (n) => { o.size = n; renderOvPreview(); }), true));
+      const row = el('div', 'ov-img-row');
+      const thumb = document.createElement('img');
+      thumb.className = 'ov-img-thumb'; thumb.alt = '';
+      const opts = ovAssets.map((a) => [a.name, a.name + (a.width ? ' (' + a.width + '\u00d7' + a.height + ')' : '')]);
+      if (!opts.length) opts.push(['', 'No images yet \u2014 upload one']);
+      const sel = ovSelect(opts, o.asset || (opts[0] && opts[0][0]) || '', (v) => { o.asset = v; thumb.src = v ? ovAssetUrl(v) : ''; renderOvPreview(); });
+      if (o.asset && !ovAssets.some((a) => a.name === o.asset)) {
+        const missing = el('option', '', o.asset + ' (missing)'); missing.value = o.asset; sel.prepend(missing); sel.value = o.asset;
+      }
+      o.asset = sel.value;
+      if (o.asset) thumb.src = ovAssetUrl(o.asset);
+      const up = el('button', 'btn btn-secondary', 'Upload\u2026');
+      up.type = 'button';
+      up.addEventListener('click', () => { ovUploadTarget = o; $('#ovFile').value = ''; $('#ovFile').click(); });
+      const del = el('button', 'ov-remove', 'Delete image');
+      del.type = 'button';
+      del.title = 'Delete the selected image from Browser2ONVIF';
+      del.disabled = !o.asset;
+      del.addEventListener('click', () => deleteOvAsset(sel.value));
+      row.append(thumb, sel, up, del);
+      grid.append(ovControl('Image (PNG, JPEG, GIF, or WebP, up to 5 MB)', row, true));
+    } else {
+      grid.append(ovControl('Text size', ovRange(14, 120, o.size, (n) => n + ' px', (n) => { o.size = n; renderOvPreview(); })));
+      if (o.type !== 'date') {
+        grid.append(ovControl('Time format', ovSelect([['12h', '12-hour (9:41 PM)'], ['24h', '24-hour (21:41)']], o.time_format, (v) => { o.time_format = v; renderOvPreview(); })));
+      }
+      if (o.type !== 'clock') {
+        grid.append(ovControl('Date format', ovSelect(OV_DATE_FORMATS, o.date_format, (v) => { o.date_format = v; renderOvPreview(); })));
+      }
+      const color = document.createElement('input');
+      color.type = 'color'; color.value = o.text_color.toLowerCase();
+      color.addEventListener('input', () => { o.text_color = color.value.toUpperCase(); renderOvPreview(); });
+      grid.append(ovControl('Text color', color));
+      const checks = el('div', 'ov-pair');
+      checks.style.flexDirection = 'column';
+      checks.style.gap = '4px';
+      if (o.type !== 'date') checks.append(ovCheck('Show seconds', o.show_seconds, (v) => { o.show_seconds = v; renderOvPreview(); }));
+      checks.append(ovCheck('Dark background pill', o.bg_pill, (v) => { o.bg_pill = v; renderOvPreview(); }));
+      grid.append(ovControl('Style', checks));
+    }
+    card.append(grid);
+    return card;
+  }
+
+  function renderOvList() {
+    const list = $('#ovList');
+    list.replaceChildren(...ovState.map((o, i) => ovCard(o, i)));
+    $('#ovAdd').disabled = ovState.length >= OV_MAX;
+    $('#cameraForm').classList.toggle('has-overlays', ovState.length > 0);
+    renderOvPreview();
+  }
+
+  async function loadOvAssets() {
+    try {
+      const data = await api('/api/overlays/assets');
+      ovAssets = (data && data.assets) || [];
+      const notice = $('#ovNotice');
+      notice.hidden = !!(data && data.available);
+      $('#ovNoticeText').textContent = (data && data.reason) || '';
+    } catch (_) { ovAssets = []; }
+  }
+
+  function readAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Could not read that file.'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function uploadOvAsset() {
+    const file = $('#ovFile').files && $('#ovFile').files[0];
+    const target = ovUploadTarget;
+    ovUploadTarget = null;
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) { toast('Images must be 5 MB or smaller', 'error'); return; }
+    try {
+      const data = await readAsDataUrl(file);
+      const info = await api('/api/overlays/assets', { method: 'POST', body: { filename: file.name, data } });
+      await loadOvAssets();
+      if (target && info && info.name) target.asset = info.name;
+      renderOvList();
+      toast('Image uploaded');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function deleteOvAsset(name) {
+    if (!name || !window.confirm('Delete this overlay image from Browser2ONVIF?')) return;
+    try {
+      await api('/api/overlays/assets/' + encodeURIComponent(name), { method: 'DELETE' });
+      for (const o of ovState) if (o.asset === name) o.asset = '';
+      await loadOvAssets();
+      for (const o of ovState) if (o.type === 'image' && !o.asset && ovAssets.length) o.asset = ovAssets[0].name;
+      renderOvList();
+      toast('Image deleted');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  function openOverlays(cam) {
+    ovState = cam && Array.isArray(cam.overlays) ? JSON.parse(JSON.stringify(cam.overlays)) : [];
+    renderOvList();
+    loadOvAssets().then(renderOvList);
+    clearInterval(ovTimer);
+    ovTimer = setInterval(() => { if ($('#cameraModal').classList.contains('open')) renderOvPreview(); else clearInterval(ovTimer); }, 1000);
+  }
+
+  function overlayBody() {
+    for (const o of ovState) if (o.type === 'image' && !o.asset) throw new Error('Pick or upload an image for the image overlay.');
+    return ovState.map((o) => Object.assign({}, o));
+  }
+
+  function initOverlays() {
+    $('#ovAdd').addEventListener('click', () => {
+      if (ovState.length >= OV_MAX) return;
+      ovState.push(ovDefaults($('#ovAddType').value));
+      renderOvList();
+    });
+    $('#ovFile').addEventListener('change', uploadOvAsset);
+    window.addEventListener('resize', renderOvPreview);
+  }
+
   function openModal(cam) {
     editingId = cam ? cam.id : null;
     $('#cameraModalTitle').textContent = cam ? 'Edit Camera' : 'Add Camera';
@@ -540,6 +843,7 @@
     }
     setSource(kind);
     $('#cameraModal').classList.add('open');
+    openOverlays(cam);
     setTimeout(() => $('#camName').focus(), 30);
   }
 
@@ -553,7 +857,7 @@
     const name = $('#camName').value.trim();
     const dedicated = $('#camDedicated').checked;
     if (kind === 'webpage') {
-      const body = { name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated };
+      const body = { name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated, overlays: overlayBody() };
       if (!body.name || !body.url) throw new Error('Name and webpage are both required.');
       return body;
     }
@@ -561,8 +865,9 @@
     if (!sel) throw new Error(kind === 'display' ? 'Pick a display.' : 'Pick an app window.');
     if (!name) throw new Error('Name is required.');
     const fps = parseInt($('#camFps').value, 10) || 15;
-    if (kind === 'display') return { source_type: 'display', name, display_id: sel.id, display_name: sel.name, fps, dedicated_ip: dedicated };
-    return { source_type: 'window', name, window_id: sel.id, app_name: sel.app, bundle_id: sel.bundle_id, window_title: sel.title, fps, dedicated_ip: dedicated };
+    const overlays = overlayBody();
+    if (kind === 'display') return { source_type: 'display', name, display_id: sel.id, display_name: sel.name, fps, dedicated_ip: dedicated, overlays };
+    return { source_type: 'window', name, window_id: sel.id, app_name: sel.app, bundle_id: sel.bundle_id, window_title: sel.title, fps, dedicated_ip: dedicated, overlays };
   }
 
   async function saveModal(event) {
@@ -1579,6 +1884,7 @@
 
     $('#cameraForm').addEventListener('submit', saveModal);
     $('#camCancel').addEventListener('click', closeModal);
+    initOverlays();
     $$('[data-source]').forEach((b) => b.addEventListener('click', () => setSource(b.dataset.source)));
     $('#capRefresh').addEventListener('click', loadSources);
     $('#capGrant').addEventListener('click', grantPermission);

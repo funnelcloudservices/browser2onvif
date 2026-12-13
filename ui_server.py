@@ -35,7 +35,7 @@ import uuid
 import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -49,6 +49,7 @@ import discovery  # noqa: E402
 import netutil  # noqa: E402
 import nvr_integrations  # noqa: E402
 import onvif_credentials  # noqa: E402
+import overlays  # noqa: E402
 import platform_compat  # noqa: E402
 import unifi  # noqa: E402
 import updater  # noqa: E402
@@ -61,6 +62,8 @@ STATIC = {
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/icon.png": ("icon.png", "image/png"),
 }
+OVERLAY_ASSET_PATH = re.compile(r"^/api/overlays/assets/([^/]{1,120})$")
+OVERLAY_UPLOAD_LIMIT = 8 * 1024 * 1024   # JSON body with a base64 image of up to overlays.ASSET_MAX_BYTES
 CAMERA_PATH = re.compile(r"^/api/cameras/([0-9a-fA-F-]{8,64})(?:/(start|stop|restart|snapshot))?$")
 ACTIVE = ("starting", "running")
 SOURCE_LABEL = {"webpage": "Webpage", "window": "App Window", "display": "Display"}
@@ -298,6 +301,7 @@ class Controller:
                 "headless": bool(spec.get("headless")),
                 "view_only": bool(spec.get("view_only")),
                 "dedicated_ip": bool(spec.get("dedicated_ip", True)),
+                "overlays": overlays.normalize_overlays(spec.get("overlays")),
                 "mode": f"{camera.screen_fps(spec)} fps" if screen else app_core.mode_text(spec),
                 "state": state,
                 "detail": runtime.detail if runtime else "",
@@ -330,6 +334,7 @@ class Controller:
             "build_expiry": self.build_expiry(),
             "log_path": app_core.log_path(),
             "platform": platform_compat.platform_info(),
+            "overlays": dict(zip(("available", "reason"), overlays.available())),
         }
         if include_logs:
             data["logs"] = list(self.logs)
@@ -354,7 +359,7 @@ class Controller:
         if not name or not url:
             raise ValueError("Name and webpage are both required.")
         url = camera.validate_page_url(url)
-        return {
+        spec = {
             "id": camera_id or str(uuid.uuid4()),
             "name": name,
             "url": url,
@@ -362,6 +367,15 @@ class Controller:
             "view_only": bool(body.get("view_only", False)),
             "dedicated_ip": bool(body.get("dedicated_ip", True)),
         }
+        return Controller.add_overlays(spec, body)
+
+    @staticmethod
+    def add_overlays(spec, body):
+        """Overlays are stored only when there are some, so cameras without them keep their old cameras.json shape."""
+        cleaned = overlays.clean_overlays(body.get("overlays"))
+        if cleaned:
+            spec["overlays"] = cleaned
+        return spec
 
     @staticmethod
     def clean_screen_spec(body, kind, camera_id=None):
@@ -392,7 +406,7 @@ class Controller:
                 raise ValueError("Pick an app window.")
         spec["fps"] = fps
         spec["dedicated_ip"] = bool(body.get("dedicated_ip", True))
-        return spec
+        return Controller.add_overlays(spec, body)
 
     # ---- Mac window / display sources ----
     def _run_helper(self, *args, timeout=15):
@@ -495,6 +509,36 @@ class Controller:
             self.save()
         self.log(f"Saved {updated['name']}.")
         return updated
+
+    # ---- overlay images ----
+    def overlay_assets(self):
+        ok, reason = overlays.available()
+        return {"assets": overlays.list_assets(), "available": ok, "reason": reason,
+                "max_bytes": overlays.ASSET_MAX_BYTES}
+
+    def upload_overlay_asset(self, body):
+        data = body.get("data")
+        if not isinstance(data, str) or not data:
+            raise ValueError("Pick an image to upload.")
+        if data.startswith("data:"):
+            data = data.partition(",")[2]
+        if len(data) > (overlays.ASSET_MAX_BYTES * 4) // 3 + 8:
+            raise ValueError(f"Images must be {overlays.ASSET_MAX_BYTES // (1024 * 1024)} MB or smaller.")
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except (ValueError, TypeError):
+            raise ValueError("The image data is not valid base64.")
+        info = overlays.save_asset(_text(body.get("filename"), 120), raw)
+        self.log("Uploaded an overlay image.")
+        return info
+
+    def delete_overlay_asset(self, name):
+        users = [spec.get("name", "") for spec in self.cameras()
+                 if any(o.get("asset") == name for o in overlays.normalize_overlays(spec.get("overlays")))]
+        if users:
+            raise RuntimeError("This image is used by " + ", ".join(users) + ". Remove it from those overlays first.")
+        overlays.delete_asset(name)
+        self.log("Deleted an overlay image.")
 
     def remove_camera(self, camera_id):
         spec = self.find(camera_id)
@@ -1181,14 +1225,14 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, status, message):
         self._json(status, {"error": message})
 
-    def _body(self):
+    def _body(self, limit=1_000_000):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             raise ValueError("Invalid Content-Length.")
         if length <= 0:
             return {}
-        if length > 1_000_000:
+        if length > limit:
             raise ValueError("Request body too large.")
         raw = self.rfile.read(length)
         try:
@@ -1284,12 +1328,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, ctl.nvr_configs((query.get("camera") or [""])[0]))
             except LookupError as error:
                 return self._error(404, str(error))
+        if path == "/api/overlays/assets":
+            return self._json(200, ctl.overlay_assets())
+        match = OVERLAY_ASSET_PATH.match(path)
+        if match:
+            try:
+                data, content_type = overlays.read_asset(unquote(match.group(1)))
+            except ValueError as error:
+                return self._error(400, str(error))
+            except LookupError as error:
+                return self._error(404, str(error))
+            return self._send(200, data, content_type)
         match = CAMERA_PATH.match(path)
         if match and match.group(2) == "snapshot":
             if not ctl.find(match.group(1)):
                 return self._error(404, "No camera with that id.")
             runtime = ctl.runtimes.get(match.group(1))
-            frame = runtime.latest_jpeg if runtime and runtime.state == "running" else b""
+            frame = (getattr(runtime, "latest_output", b"") or runtime.latest_jpeg) if runtime and runtime.state == "running" else b""
             if not frame:
                 return self._send(204)
             return self._send(200, frame, "image/jpeg")
@@ -1351,7 +1406,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized(parse_qs(parsed.query)):
             return self._deny()
         try:
-            body = self._body()
+            body = self._body(OVERLAY_UPLOAD_LIMIT if parsed.path == "/api/overlays/assets" else 1_000_000)
             return handler(parsed.path, body)
         except ValueError as error:
             return self._error(400, str(error))
@@ -1376,6 +1431,8 @@ class Handler(BaseHTTPRequestHandler):
         ctl = self.controller
         if path == "/api/cameras":
             return self._json(201, ctl.add_camera(body))
+        if path == "/api/overlays/assets":
+            return self._json(201, ctl.upload_overlay_asset(body))
         if path == "/api/cameras/start-all":
             ctl.ensure_can_start()
             ctl.background(ctl.start_many, ctl.cameras(), name="start-all")
@@ -1443,6 +1500,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(404, "Not found.")
 
     def _delete(self, path, body):
+        match = OVERLAY_ASSET_PATH.match(path)
+        if match:
+            self.controller.delete_overlay_asset(unquote(match.group(1)))
+            return self._json(200, {"ok": True})
         match = CAMERA_PATH.match(path)
         if match and not match.group(2):
             self.controller.remove_camera(match.group(1))

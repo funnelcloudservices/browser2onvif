@@ -48,6 +48,9 @@ RUN set -eux; \
     if getent group render >/dev/null; then usermod -aG render b2o; fi; \
     install -d -m 0700 -o b2o -g b2o /data
 
+# Pillow draws the per-camera overlays (clock / date / logo); the manylinux wheel carries its own image libraries.
+RUN pip install --no-cache-dir --disable-pip-version-check "pillow>=11.0,<14"
+
 WORKDIR /app
 COPY *.py /app/
 COPY ui/ /app/ui/

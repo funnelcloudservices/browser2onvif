@@ -385,6 +385,31 @@
           <span class="switch"><input id="camDedicated" type="checkbox" checked><span class="slider"></span></span>
         </label>
       </div>
+      <div class="overlay-section" id="overlaySection">
+        <div class="ov-head">
+          <div>
+            <div class="setting-title">Overlays</div>
+            <div class="setting-desc">Burn a clock, date, or logo into this camera&rsquo;s video.</div>
+          </div>
+          <div class="ov-add">
+            <select id="ovAddType" class="select" aria-label="Overlay type">
+              <option value="clock">Clock</option>
+              <option value="date">Date</option>
+              <option value="datetime">Date &amp; Time</option>
+              <option value="image">Image / Logo</option>
+            </select>
+            <button type="button" id="ovAdd" class="btn btn-secondary">+ Add Overlay</button>
+          </div>
+        </div>
+        <div id="ovNotice" class="cap-notice" hidden>
+          <div class="cap-notice-text"><strong>Overlays unavailable in this build</strong><span id="ovNoticeText"></span></div>
+        </div>
+        <div id="ovPreview" class="ov-preview" aria-label="Overlay preview" hidden>
+          <span class="ov-preview-label">Preview &middot; 16:9</span>
+        </div>
+        <div id="ovList" class="ov-list"></div>
+        <input type="file" id="ovFile" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
+      </div>
       <div class="modal-actions">
         <button type="button" id="camCancel" class="btn btn-ghost">Cancel</button>
         <button type="submit" id="camSave" class="btn btn-primary">Add Camera</button>

@@ -87,7 +87,7 @@ NUMERIC_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[3]:-0}.${BASH_REMATCH[5]:-0}"
 # END version-stamp
 
 # The Python files that ship inside the app (explicit on purpose: nothing else is copied in).
-PY_FILES=(app_core.py browser2onvif.py camera.py cdp.py discovery.py netutil.py onvif_server.py rtsp_server.py ui_server.py unifi.py nvr_integrations.py onvif_credentials.py updater.py build_expiry.py platform_compat.py platform_win.py diagnostics.py)
+PY_FILES=(app_core.py browser2onvif.py camera.py cdp.py discovery.py netutil.py onvif_server.py rtsp_server.py ui_server.py unifi.py nvr_integrations.py onvif_credentials.py updater.py build_expiry.py platform_compat.py platform_win.py diagnostics.py overlays.py)
 
 # Refuse to delete anything that is not an app bundle named Browser2ONVIF.app.
 safe_app_path() {
@@ -149,7 +149,42 @@ chmod +x "$STAGE/Contents/Resources/b2o-screencap"
 for file in "${PY_FILES[@]}"; do
   cp "$ROOT/$file" "$STAGE/Contents/Resources/$file"
 done
-cp -R "$ROOT"/ui/. "$STAGE/Contents/Resources/ui/"   # index.html, styles.css, app.js, icon.png
+cp -R "$ROOT"/ui/. "$STAGE/Contents/Resources/ui/"
+
+# BEGIN pillow-bundle
+# Camera overlays (overlays.py) draw with Pillow. The app runs on Homebrew Python 3.13 in isolated mode, so the
+# official Pillow wheel (MIT-CMU; it carries its own libjpeg / zlib / FreeType) is unpacked into Contents/Resources/pylib.
+# B2O_PILLOW_WHEEL=/path/to/pillow-*.whl uses a local wheel; B2O_SKIP_PILLOW=1 skips it (overlays are then unavailable).
+PILLOW_SPEC="${B2O_PILLOW_SPEC:-pillow>=11.0,<14}"
+PYLIB="$STAGE/Contents/Resources/pylib"
+if [[ "${B2O_SKIP_PILLOW:-0}" == "1" ]]; then
+  echo "    (B2O_SKIP_PILLOW=1: Pillow not bundled; camera overlays will be unavailable in this build)"
+else
+  echo "==> Bundling Pillow for camera overlays ($PILLOW_SPEC)"
+  WHEEL_DIR="$(mktemp -d)"
+  if [[ -n "${B2O_PILLOW_WHEEL:-}" && -f "${B2O_PILLOW_WHEEL}" ]]; then
+    cp "$B2O_PILLOW_WHEEL" "$WHEEL_DIR/"
+  else
+    "$PY" -m pip download --quiet --disable-pip-version-check --no-deps --only-binary=:all:       --platform macosx_11_0_arm64 --python-version 3.13 --implementation cp --abi cp313       -d "$WHEEL_DIR" "$PILLOW_SPEC" || echo "    (warning: could not download Pillow)"
+  fi
+  WHEEL="$(ls "$WHEEL_DIR"/[Pp]illow-*.whl 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$WHEEL" ]]; then
+    mkdir -p "$PYLIB"
+    "$PY" - "$WHEEL" "$PYLIB" <<'PYUNZIP'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as wheel:
+    for member in wheel.namelist():
+        if member.startswith("/") or ".." in member.split("/"):
+            raise SystemExit("unsafe path in wheel: " + member)
+    wheel.extractall(sys.argv[2])
+PYUNZIP
+    echo "    bundled $(basename "$WHEEL")"
+  else
+    echo "    (warning: Pillow is not bundled; camera overlays will be unavailable in this build)"
+  fi
+  rm -rf "$WHEEL_DIR"
+fi
+# END pillow-bundle   # index.html, styles.css, app.js, icon.png
 cp "$ROOT/vendor/ffmpeg" "$STAGE/Contents/Resources/ffmpeg"
 chmod +x "$STAGE/Contents/Resources/ffmpeg"
 # The app must run on a Mac without Homebrew and ship under the LGPL: refuse a GPL or dynamically linked ffmpeg.

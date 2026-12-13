@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 import app_core
 import camera
+import overlays
 import platform_compat
 import updater
 
@@ -251,6 +252,7 @@ def _camera_rows(ctl, terms):
             "headless": bool(spec.get("headless")),
             "view_only": bool(spec.get("view_only")),
             "dedicated_ip": bool(spec.get("dedicated_ip", True)),
+            "overlays": overlays.summary(spec.get("overlays")),   # counts and types only, never image names
         }
     return rows
 

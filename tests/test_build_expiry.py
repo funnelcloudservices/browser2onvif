@@ -482,6 +482,7 @@ def fresh_env(base, bin_dir):
     env = {k: v for k, v in os.environ.items() if k not in ("CODESIGN_IDENTITY", "NOTARY_PROFILE", "SOURCE_DATE_EPOCH", "DEST")}
     env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "/usr/bin:/bin")
     env["B2O_ALLOW_UNVERIFIED_FFMPEG"] = "1"   # the stand-in ffmpeg below is a shell script; scripts/verify_ffmpeg_lgpl_macos.sh is tested in test_lgpl_ffmpeg.py
+    env["B2O_SKIP_PILLOW"] = "1"   # no network download of the Pillow wheel in tests (tests/test_overlays.py covers it)
     env["SHIM_LOG"] = os.path.join(base, "calls.log")
     env["SHIM_MOUNT"] = os.path.join(base, "Volumes", "Browser2ONVIF")
     env["TMPDIR"] = os.path.join(base, "tmp")
@@ -503,7 +504,7 @@ def make_build_root(base):
     shutil.copy(os.path.join(ROOT, "assets", "dmg_background.png"), os.path.join(root, "assets"))
     for f in ("app_core.py", "browser2onvif.py", "camera.py", "cdp.py", "discovery.py", "netutil.py", "onvif_server.py", "rtsp_server.py",
               "ui_server.py", "unifi.py", "nvr_integrations.py", "onvif_credentials.py", "updater.py", "build_expiry.py",
-              "platform_compat.py", "platform_win.py", "diagnostics.py"):
+              "platform_compat.py", "platform_win.py", "diagnostics.py", "overlays.py"):
         shutil.copy(os.path.join(ROOT, f), root)
     shutil.copytree(os.path.join(ROOT, "ui"), os.path.join(root, "ui"))
     for f in ("main.m", "screen_capture.m"):

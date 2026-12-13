@@ -22,6 +22,7 @@ import zlib
 import cdp
 import netutil
 import onvif_server
+import overlays
 import platform_compat
 import rtsp_server
 
@@ -428,6 +429,8 @@ class CameraRuntime:
         self.device_xaddr = ""
         self.media_xaddr = ""
         self.latest_jpeg = b""
+        self.latest_output = b""   # the newest frame as sent to the encoder (overlays drawn); snapshots use it
+        self.overlays = overlays.OverlayCompositor.from_spec(spec, log=log)
         self.owns_alias = False
         self.alias_iface = ""
         self._stop = threading.Event()
@@ -738,7 +741,7 @@ class CameraRuntime:
                 self.frames += 1
                 if self.frames == 1:
                     self.log(f"{self.name}: receiving the {'window' if self.source_type == 'window' else 'display'}.")
-                self._write_frame(self.latest_jpeg)
+                self._write_frame(self._overlay_frame(self.latest_jpeg))
             next_tick += period
             delay = next_tick - time.monotonic()
             if delay > 0:
@@ -817,7 +820,7 @@ class CameraRuntime:
                 self.frames += 1
                 if self.frames == 1:
                     self.log(f"{self.name}: receiving the page.")
-                self._write_frame(self.latest_jpeg)
+                self._write_frame(self._overlay_frame(self.latest_jpeg))
             next_tick += period
             delay = next_tick - time.monotonic()
             if delay > 0:
@@ -840,6 +843,25 @@ class CameraRuntime:
                 _HW_ENCODER_BROKEN.set()
                 self.log(f"{self.name}: the hardware video encoder did not start; switching to software H.264.")
             raise RuntimeError("Video encoder quit.")
+
+    def _output_size(self):
+        """The stream's frame size (overlays are drawn at this size so their placement matches the NVR picture)."""
+        return (int(getattr(self, "width", 0) or WIDTH), int(getattr(self, "height", 0) or HEIGHT))
+
+    def _overlay_frame(self, jpeg):
+        """Draw this camera's overlays onto a JPEG frame. Any failure streams the plain frame instead."""
+        compositor = getattr(self, "overlays", None)
+        if compositor is None or not compositor.active:
+            self.latest_output = jpeg
+            return jpeg
+        try:
+            frame = compositor.process(jpeg, self._output_size())
+        except Exception as error:  # noqa: BLE001 - overlays must never take the camera down
+            self.log(f"{self.name}: overlays turned off for this run ({type(error).__name__}: {error}).")
+            compositor.disabled_reason = str(error) or type(error).__name__
+            frame = jpeg
+        self.latest_output = frame
+        return frame
 
     def _write_frame(self, payload):
         try:
