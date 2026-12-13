@@ -19,6 +19,21 @@
   --warn-soft: rgba(245, 158, 11, 0.16);
   --danger: #ef4444;
   --danger-soft: rgba(239, 68, 68, 0.12);
+  --success: #22c55e;
+  --success-strong: #16a34a;
+  --success-text: #ffffff;
+  --success-border: #2bd067;
+  --success-glow: rgba(34, 197, 94, 0.38);
+  --danger-strong: #dc2626;
+  --danger-border: rgba(239, 68, 68, 0.42);
+  --danger-glow: rgba(239, 68, 68, 0.34);
+  --adopt: #38bdf8;
+  --adopt-soft: rgba(56, 189, 248, 0.12);
+  --adopt-border: rgba(56, 189, 248, 0.42);
+  --adopt-glow: rgba(56, 189, 248, 0.3);
+  --btn-dim: #1a212c;
+  --btn-dim-hover: #232c39;
+  --btn-sheen: rgba(255, 255, 255, 0.08);
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.28);
   --radius: 12px;
   --radius-sm: 8px;
@@ -42,6 +57,22 @@
     --live: #059669;
     --live-soft: rgba(5, 150, 105, 0.1);
     --warn-soft: rgba(217, 119, 6, 0.12);
+    --success: #16a34a;
+    --success-strong: #15803d;
+    --success-border: #15803d;
+    --success-glow: rgba(22, 163, 74, 0.3);
+    --danger: #dc2626;
+    --danger-strong: #b91c1c;
+    --danger-soft: rgba(220, 38, 38, 0.08);
+    --danger-border: rgba(220, 38, 38, 0.36);
+    --danger-glow: rgba(220, 38, 38, 0.24);
+    --adopt: #0369a1;
+    --adopt-soft: rgba(2, 132, 199, 0.08);
+    --adopt-border: rgba(2, 132, 199, 0.4);
+    --adopt-glow: rgba(2, 132, 199, 0.22);
+    --btn-dim: #f1f4f8;
+    --btn-dim-hover: #e6ebf2;
+    --btn-sheen: rgba(255, 255, 255, 0.55);
     --shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 6px 20px rgba(15, 23, 42, 0.06);
     color-scheme: light;
   }
@@ -63,6 +94,22 @@
   --live: #059669;
   --live-soft: rgba(5, 150, 105, 0.1);
   --warn-soft: rgba(217, 119, 6, 0.12);
+  --success: #16a34a;
+  --success-strong: #15803d;
+  --success-border: #15803d;
+  --success-glow: rgba(22, 163, 74, 0.3);
+  --danger: #dc2626;
+  --danger-strong: #b91c1c;
+  --danger-soft: rgba(220, 38, 38, 0.08);
+  --danger-border: rgba(220, 38, 38, 0.36);
+  --danger-glow: rgba(220, 38, 38, 0.24);
+  --adopt: #0369a1;
+  --adopt-soft: rgba(2, 132, 199, 0.08);
+  --adopt-border: rgba(2, 132, 199, 0.4);
+  --adopt-glow: rgba(2, 132, 199, 0.22);
+  --btn-dim: #f1f4f8;
+  --btn-dim-hover: #e6ebf2;
+  --btn-sheen: rgba(255, 255, 255, 0.55);
   --shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 6px 20px rgba(15, 23, 42, 0.06);
   color-scheme: light;
 }
@@ -168,22 +215,68 @@ h2 { font-size: 16px; font-weight: 650; margin: 0 0 14px; }
   color: var(--danger); font-weight: 500; border-bottom: 1px solid var(--border);
 }
 
-/* ---------- Buttons ---------- */
+/* ---------- Buttons ----------
+   Roles: green = start / positive (.btn-success), red = stop / destructive (.btn-stop solid, .btn-danger tinted),
+   dim = neutral secondary (.btn-secondary / .btn-ghost), blue-cyan = UniFi adopt (.btn-adopt / .adopt-btn). */
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 30px; padding: 0 13px;
   border-radius: var(--radius-sm); border: 1px solid transparent; font-weight: 550; cursor: default;
-  transition: background 0.12s, border-color 0.12s, color 0.12s, transform 0.05s;
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, color 0.14s ease, transform 0.14s ease, filter 0.14s ease;
 }
-.btn:active:not(:disabled) { transform: scale(0.98); }
-.btn:disabled { opacity: 0.45; }
-.btn-primary { background: var(--accent); color: #fff; }
-.btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
-.btn-secondary { background: var(--surface-3); border-color: var(--border); color: var(--text); }
-.btn-secondary:hover:not(:disabled) { border-color: var(--border-strong); background: var(--border); }
+.btn:hover:not(:disabled) { transform: translateY(-1px); }
+.btn:active:not(:disabled) { transform: translateY(0) scale(0.985); box-shadow: none; transition-duration: 0.05s; }
+.btn:disabled { opacity: 0.38; filter: saturate(0.35); box-shadow: none; transform: none; }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.btn-primary { background: linear-gradient(180deg, var(--accent), var(--accent-hover)); border-color: var(--accent-hover); color: #fff; box-shadow: inset 0 1px 0 var(--btn-sheen); }
+.btn-primary:hover:not(:disabled) { background: linear-gradient(180deg, #4b8ef8, var(--accent)); box-shadow: inset 0 1px 0 var(--btn-sheen), 0 4px 14px rgba(59, 130, 246, 0.32); }
+
+/* Dim / muted secondary actions */
+.btn-secondary { background: var(--btn-dim); border-color: var(--border-strong); color: var(--text); box-shadow: inset 0 1px 0 var(--btn-sheen); }
+.btn-secondary:hover:not(:disabled) { background: var(--btn-dim-hover); border-color: var(--text-3); }
 .btn-ghost { background: transparent; color: var(--text-2); border-color: var(--border); }
-.btn-ghost:hover:not(:disabled) { color: var(--text); background: var(--surface-3); }
-.btn-danger { color: var(--danger); }
-.btn-danger:hover:not(:disabled) { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+.btn-ghost:hover:not(:disabled) { color: var(--text); background: var(--btn-dim); border-color: var(--border-strong); }
+
+/* Green: start / positive */
+.btn-success {
+  background: linear-gradient(180deg, var(--success), var(--success-strong)); border-color: var(--success-border);
+  color: var(--success-text, #fff); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 2px rgba(0, 0, 0, 0.18);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.12);
+}
+.btn-success:hover:not(:disabled) {
+  background: linear-gradient(180deg, #2fd56a, var(--success)); border-color: var(--success);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 4px 16px var(--success-glow);
+}
+
+/* Red, solid: stop a running camera */
+.btn-stop {
+  background: linear-gradient(180deg, var(--danger), var(--danger-strong)); border-color: var(--danger-strong); color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 2px rgba(0, 0, 0, 0.18); text-shadow: 0 1px 0 rgba(0, 0, 0, 0.12);
+}
+.btn-stop:hover:not(:disabled) { background: linear-gradient(180deg, #f25c5c, var(--danger)); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 4px 16px var(--danger-glow); }
+
+/* Red, tinted: destructive but secondary (Remove, Stop All, Clear, Reset); intensifies on hover */
+.btn-danger { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
+.btn-danger:hover:not(:disabled) {
+  background: linear-gradient(180deg, var(--danger), var(--danger-strong)); border-color: var(--danger-strong); color: #fff;
+  box-shadow: 0 4px 14px var(--danger-glow);
+}
+
+/* UniFi adopt accent */
+.btn-adopt, .adopt-btn { position: relative; overflow: hidden; background: var(--adopt-soft); border-color: var(--adopt-border); color: var(--adopt); }
+.btn-adopt::after, .adopt-btn::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none; transform: translateX(-120%);
+  background: linear-gradient(100deg, transparent 30%, rgba(255, 255, 255, 0.16) 50%, transparent 70%); transition: transform 0.5s ease;
+}
+.btn-adopt:hover:not(:disabled), .adopt-btn:hover:not(:disabled) {
+  background: var(--adopt-soft); border-color: var(--adopt); color: var(--adopt); box-shadow: 0 0 0 1px var(--adopt-border), 0 4px 14px var(--adopt-glow);
+}
+.btn-adopt:hover:not(:disabled)::after, .adopt-btn:hover:not(:disabled)::after { transform: translateX(120%); }
+
+@media (prefers-reduced-motion: reduce) {
+  .btn, .btn::after { transition: none !important; }
+  .btn:hover:not(:disabled) { transform: none; }
+}
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ---------- Camera cards ---------- */

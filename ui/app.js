@@ -275,12 +275,12 @@
     const detail = el('div', 'card-detail');
 
     const actions = el('div', 'card-actions');
-    const toggle = el('button', 'btn btn-primary toggle-btn');
-    const restart = el('button', 'btn btn-ghost restart-btn', 'Restart');
-    const edit = el('button', 'btn btn-ghost edit-btn', 'Edit');
-    const adopt = el('button', 'btn btn-ghost adopt-btn', 'Adopt in Protect');
+    const toggle = el('button', 'btn btn-success toggle-btn');
+    const restart = el('button', 'btn btn-secondary restart-btn', 'Restart');
+    const edit = el('button', 'btn btn-secondary edit-btn', 'Edit');
+    const adopt = el('button', 'btn btn-adopt adopt-btn', 'Adopt in Protect');
     adopt.title = 'Add this camera to UniFi Protect by its IP address and ONVIF port';
-    const remove = el('button', 'btn btn-ghost btn-danger', 'Remove');
+    const remove = el('button', 'btn btn-danger remove-btn', 'Remove');
     [toggle, restart, edit, adopt, remove].forEach((b) => { b.type = 'button'; });
     restart.title = 'Stop and start this camera, keeping its address and ports';
     const current = () => state.cameras.find((c) => c.id === cam.id) || cam;
@@ -330,8 +330,8 @@
     detail.hidden = !showDetail;
     const toggle = $('.toggle-btn', card);
     toggle.textContent = isActive(cam) ? 'Stop' : 'Start';
-    toggle.classList.toggle('btn-primary', !isActive(cam));
-    toggle.classList.toggle('btn-secondary', isActive(cam));
+    toggle.classList.toggle('btn-success', !isActive(cam));   // green Start while stopped
+    toggle.classList.toggle('btn-stop', isActive(cam));       // red Stop while running
     $('.edit-btn', card).disabled = false;   // a running camera can have its resolution / frame rate / fit / overlays edited
     const restartBtn = $('.restart-btn', card);
     restartBtn.hidden = cam.state !== 'running' && cam.state !== 'error';

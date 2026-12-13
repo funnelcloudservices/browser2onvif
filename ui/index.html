@@ -67,9 +67,9 @@
             <p class="subtitle">Each webpage, Mac app window, or display becomes an ONVIF camera that UniFi Protect discovers on your network.</p>
           </div>
           <div class="toolbar">
-            <button type="button" id="startAll" class="btn btn-secondary">&#9654;&#xFE0E; Start All</button>
-            <button type="button" id="stopAll" class="btn btn-secondary">&#9632;&#xFE0E; Stop All</button>
-            <button type="button" id="addCamera" class="btn btn-primary">+ Add Camera</button>
+            <button type="button" id="startAll" class="btn btn-success">&#9654;&#xFE0E; Start All</button>
+            <button type="button" id="stopAll" class="btn btn-danger">&#9632;&#xFE0E; Stop All</button>
+            <button type="button" id="addCamera" class="btn btn-success">+ Add Camera</button>
           </div>
         </header>
         <div id="cameraGrid" class="camera-grid"></div>
@@ -77,7 +77,7 @@
           <div class="empty-icon" aria-hidden="true">&#9673;</div>
           <h2>No cameras yet</h2>
           <p>Add a webpage (like a weather radar or a live map), a Mac app window, or a whole display, and it shows up in UniFi Protect as a camera.</p>
-          <button type="button" id="emptyAdd" class="btn btn-primary">+ Add Camera</button>
+          <button type="button" id="emptyAdd" class="btn btn-success">+ Add Camera</button>
         </div>
       </section>
 
@@ -119,10 +119,10 @@
           </div>
           <p class="hint">Create the API key on the console under Settings &rarr; Control Plane &rarr; Integrations. Leave a secret blank to keep the saved one.</p>
           <div class="form-actions">
-            <button type="submit" id="unifiSave" class="btn btn-secondary">Save</button>
-            <button type="button" id="unifiCheck" class="btn btn-primary">Test Connection</button>
-            <button type="button" id="unifiAdoptAll" class="btn btn-primary" title="Add every running camera to UniFi Protect by its IP address and ONVIF port">Adopt Running Cameras</button>
-            <button type="button" id="unifiResetPin" class="btn btn-secondary" title="Forget the console's pinned HTTPS certificate">Reset Pinned Certificate</button>
+            <button type="submit" id="unifiSave" class="btn btn-success">Save</button>
+            <button type="button" id="unifiCheck" class="btn btn-secondary">Test Connection</button>
+            <button type="button" id="unifiAdoptAll" class="btn btn-adopt" title="Add every running camera to UniFi Protect by its IP address and ONVIF port">Adopt Running Cameras</button>
+            <button type="button" id="unifiResetPin" class="btn btn-danger" title="Forget the console's pinned HTTPS certificate">Reset Pinned Certificate</button>
           </div>
           <p class="hint">Consoles use a self-signed HTTPS certificate. The first one Browser2ONVIF sees is pinned, and nothing is sent if it later changes. Reset the pin only if you replaced the console or its certificate.</p>
           <p class="hint">Uses your local UniFi admin login to add running cameras directly by IP:port — useful when Protect only auto-discovers one camera on the same computer.</p>
@@ -157,8 +157,8 @@
             </div>
             <p class="hint">Leave the password blank to keep the saved one. Turn off Verify certificate only for a self-signed Blue Iris certificate on your own network. Test Connection uses what is typed here without saving it.</p>
             <div class="form-actions">
-              <button type="submit" id="biSave" class="btn btn-secondary">Save</button>
-              <button type="button" id="biTest" class="btn btn-primary">Test Connection</button>
+              <button type="submit" id="biSave" class="btn btn-success">Save</button>
+              <button type="button" id="biTest" class="btn btn-secondary">Test Connection</button>
             </div>
             <div id="biResult" class="banner" hidden></div>
           </form>
@@ -207,7 +207,7 @@
             </select>
             <label class="check"><input id="autoScroll" type="checkbox" checked> Auto-scroll</label>
             <button type="button" id="copyLogs" class="btn btn-secondary">Copy Logs</button>
-            <button type="button" id="clearLogs" class="btn btn-ghost">Clear</button>
+            <button type="button" id="clearLogs" class="btn btn-danger">Clear</button>
           </div>
         </header>
         <pre id="logView" class="log-view"></pre>
@@ -262,7 +262,7 @@
             <div id="ocStatus" class="oc-status" role="status" aria-live="polite"></div>
             <div class="upd-feed-actions">
               <button type="button" id="ocReset" class="btn btn-ghost">Reset to Default (admin / admin)</button>
-              <button type="submit" id="ocSave" class="btn btn-primary">Save Credentials</button>
+              <button type="submit" id="ocSave" class="btn btn-success">Save Credentials</button>
             </div>
           </div>
           <p class="hint oc-hint">A custom password is stored in the macOS Keychain, never in the settings file. Changes apply to running cameras immediately.</p>
@@ -305,7 +305,7 @@
             <div class="field upd-feed-field">
               <input id="updFeedUrl" type="text" spellcheck="false" autocomplete="off" placeholder="https://example.com/updates.json">
               <div class="upd-feed-actions">
-                <button type="button" id="updFeedSave" class="btn btn-secondary">Save</button>
+                <button type="button" id="updFeedSave" class="btn btn-success">Save</button>
                 <button type="button" id="updFeedReset" class="btn btn-ghost">Use Default</button>
               </div>
             </div>
@@ -437,7 +437,7 @@
       </div>
       <div class="modal-actions">
         <button type="button" id="camCancel" class="btn btn-ghost">Cancel</button>
-        <button type="submit" id="camSave" class="btn btn-primary">Add Camera</button>
+        <button type="submit" id="camSave" class="btn btn-success">Add Camera</button>
       </div>
     </form>
   </div>
@@ -479,7 +479,7 @@
         <span class="spacer"></span>
         <button type="button" id="updatePage" class="btn btn-secondary">View Release Page</button>
         <button type="button" id="updateOpen" class="btn btn-secondary" hidden>Open Downloaded DMG</button>
-        <button type="button" id="updateInstall" class="btn btn-primary" hidden>Update Now</button>
+        <button type="button" id="updateInstall" class="btn btn-success" hidden>Update Now</button>
         <button type="button" id="updateDownload" class="btn btn-primary">Download &amp; Verify (.dmg)</button>
       </div>
     </div>
