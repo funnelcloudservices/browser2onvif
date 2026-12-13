@@ -11,6 +11,8 @@
 //       --fps <5-30> (15)  --width <W> (1280)  --height <H> (720)  --quality <0.1-1.0> (0.75)
 //       --no-cursor        hide the mouse pointer
 //       --exit-on-stdin-eof  quit when the parent closes our stdin (orphan protection)
+//   b2o-screencap --capture-audio-pid <pid> [--sample-rate 48000] [--channels 2] [--exit-on-stdin-eof]
+//       one Chrome's audio (that process and its children) as raw float32 PCM on stdout (macOS 13+)
 //
 // Frame protocol on stdout: 4-byte big-endian uint32 length, then that many bytes of JPEG. Nothing else
 // is ever written to stdout in capture mode; all diagnostics go to stderr.
@@ -32,6 +34,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
 #include <errno.h>
+#include <libproc.h>
 #include <math.h>
 #include <signal.h>
 #include <stdint.h>
@@ -755,6 +758,315 @@ static int B2OCapture(BOOL wantWindow, long sourceID, NSString *app, NSString *t
     return B2OExitOK;
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Audio mode (Browser2ONVIF "Include audio"): one camera's Chrome only, raw float32 PCM on stdout.
+//
+//   b2o-screencap --capture-audio-pid <chrome pid> [--sample-rate 48000] [--channels 2] [--exit-on-stdin-eof]
+//
+// Captures the audio of the given process and every process under it (Chrome plays sound from a helper
+// process), re-checked every 2 seconds. Output: interleaved little-endian float32 at the requested rate,
+// silence while the page is quiet so the stream never stalls. Needs macOS 13 and Screen Recording.
+// ---------------------------------------------------------------------------------------------
+
+static pid_t B2OParentPID(pid_t pid) {
+    struct proc_bsdinfo info;
+    int size = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info));
+    return size == (int)sizeof(info) ? (pid_t)info.pbi_ppid : 0;
+}
+
+static BOOL B2OUnderPID(pid_t pid, pid_t root) {
+    for (int depth = 0; depth < 32 && pid > 1; depth++) {
+        if (pid == root) {
+            return YES;
+        }
+        pid = B2OParentPID(pid);
+    }
+    return NO;
+}
+
+API_AVAILABLE(macos(13.0))
+@interface B2OAudioCapturer : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic, strong) SCStream *stream;
+@property(nonatomic, strong) dispatch_queue_t audioQueue;
+@property(nonatomic, strong) dispatch_source_t monitor;
+@property(nonatomic, strong) dispatch_source_t filler;
+@property(nonatomic, strong) NSSet<NSNumber *> *pids;
+@property(nonatomic) pid_t rootPID;
+@property(nonatomic) long sampleRate;
+@property(nonatomic) long channels;
+@property(nonatomic) CFAbsoluteTime lastAudio;
+@property(nonatomic) BOOL checking;
+@property(nonatomic) BOOL announced;
+@end
+
+@implementation B2OAudioCapturer
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _audioQueue = dispatch_queue_create("b2o.screencap.audio", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
+- (NSArray<SCRunningApplication *> *)appsIn:(SCShareableContent *)content pids:(NSSet<NSNumber *> **)outPIDs {
+    NSMutableArray<SCRunningApplication *> *apps = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *pids = [NSMutableSet set];
+    for (SCRunningApplication *app in content.applications) {
+        if (B2OUnderPID(app.processID, self.rootPID)) {
+            [apps addObject:app];
+            [pids addObject:@(app.processID)];
+        }
+    }
+    if (outPIDs != NULL) {
+        *outPIDs = pids;
+    }
+    return apps;
+}
+
+- (SCStreamConfiguration *)configuration {
+    SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
+    configuration.width = 2;   // video is required by the API but unused: smallest, slowest possible
+    configuration.height = 2;
+    configuration.minimumFrameInterval = CMTimeMake(1, 1);
+    configuration.showsCursor = NO;
+    configuration.capturesAudio = YES;
+    configuration.excludesCurrentProcessAudio = YES;
+    configuration.sampleRate = (NSInteger)self.sampleRate;
+    configuration.channelCount = (NSInteger)self.channels;
+    return configuration;
+}
+
+- (int)startWithContent:(SCShareableContent *)content {
+    NSSet<NSNumber *> *pids = nil;
+    NSArray<SCRunningApplication *> *apps = [self appsIn:content pids:&pids];
+    SCDisplay *display = content.displays.firstObject;
+    if (apps.count == 0 || display == nil) {
+        B2OLog(@"Chrome process %d is not available for audio capture.", self.rootPID);
+        return B2OExitNotFound;
+    }
+    self.pids = pids;
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display includingApplications:apps exceptingWindows:@[]];
+    self.stream = [[SCStream alloc] initWithFilter:filter configuration:[self configuration] delegate:self];
+    NSError *error = nil;
+    if (![self.stream addStreamOutput:self type:SCStreamOutputTypeAudio sampleHandlerQueue:self.audioQueue error:&error]) {
+        B2OLog(@"Could not attach to the audio stream: %@", error.localizedDescription);
+        return B2OExitFailed;
+    }
+    __block NSError *startError = nil;
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    [self.stream startCaptureWithCompletionHandler:^(NSError *failure) {
+        startError = failure;
+        dispatch_semaphore_signal(started);
+    }];
+    if (!B2OWait(started, 10.0)) {
+        B2OLog(@"Timed out starting audio capture.");
+        return B2OExitFailed;
+    }
+    if (startError != nil) {
+        B2OLog(@"Could not start audio capture: %@", startError.localizedDescription);
+        return B2OIsPermissionError(startError) ? B2OExitPermission : B2OExitFailed;
+    }
+    B2OLog(@"Capturing audio of Chrome %d (%lu processes) at %ld Hz, %ld ch.", self.rootPID,
+           (unsigned long)pids.count, self.sampleRate, self.channels);
+    self.lastAudio = CFAbsoluteTimeGetCurrent();
+    [self startTimers];
+    return B2OExitOK;
+}
+
+- (void)startTimers {
+    dispatch_queue_t utility = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    self.monitor = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, utility);
+    dispatch_source_set_timer(self.monitor, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                              (uint64_t)(2 * NSEC_PER_SEC), (uint64_t)(NSEC_PER_SEC / 2));
+    __weak B2OAudioCapturer *weakSelf = self;
+    dispatch_source_set_event_handler(self.monitor, ^{
+        [weakSelf checkProcesses];
+    });
+    dispatch_resume(self.monitor);
+    // Silence filler: a quiet page delivers no samples; keep a steady 20 ms of silence flowing instead.
+    self.filler = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.audioQueue);
+    dispatch_source_set_timer(self.filler, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 50)),
+                              (uint64_t)(NSEC_PER_SEC / 50), (uint64_t)(NSEC_PER_SEC / 500));
+    dispatch_source_set_event_handler(self.filler, ^{
+        [weakSelf fillSilence];
+    });
+    dispatch_resume(self.filler);
+}
+
+- (void)fillSilence {
+    if (CFAbsoluteTimeGetCurrent() - self.lastAudio < 0.2) {
+        return;
+    }
+    size_t frames = (size_t)(self.sampleRate / 50);
+    size_t bytes = frames * (size_t)self.channels * sizeof(float);
+    float *zeros = calloc(1, bytes);
+    if (zeros == NULL) {
+        return;
+    }
+    struct iovec part = {zeros, bytes};
+    B2OWriteAll(&part, 1);
+    free(zeros);
+}
+
+- (void)checkProcesses {
+    if (getppid() == 1) {
+        B2OLog(@"Browser2ONVIF is gone; stopping audio.");
+        exit(B2OExitOK);
+    }
+    if (self.checking) {
+        return;
+    }
+    self.checking = YES;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                               onScreenWindowsOnly:NO
+                                                 completionHandler:^(SCShareableContent *content, NSError *error) {
+        dispatch_async(self.audioQueue, ^{
+            [self refreshWith:content error:error];
+        });
+    }];
+}
+
+- (void)refreshWith:(SCShareableContent *)content error:(NSError *)error {
+    self.checking = NO;
+    if (content == nil) {
+        if (B2OIsPermissionError(error)) {
+            B2OLog(@"Screen Recording permission was turned off.");
+            exit(B2OExitPermission);
+        }
+        return;
+    }
+    if (kill(self.rootPID, 0) != 0 && errno == ESRCH) {
+        B2OLog(@"Chrome %d quit; stopping audio.", self.rootPID);
+        exit(B2OExitNotFound);
+    }
+    NSSet<NSNumber *> *pids = nil;
+    NSArray<SCRunningApplication *> *apps = [self appsIn:content pids:&pids];
+    SCDisplay *display = content.displays.firstObject;
+    if (apps.count == 0 || display == nil || [pids isEqualToSet:self.pids]) {
+        return;
+    }
+    self.pids = pids;
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display includingApplications:apps exceptingWindows:@[]];
+    [self.stream updateContentFilter:filter completionHandler:^(NSError *failure) {
+        if (failure != nil) {
+            B2OLog(@"Could not follow Chrome's audio process: %@", failure.localizedDescription);
+        }
+    }];
+}
+
+// SCStreamOutput: interleave whatever ScreenCaptureKit hands us (normally non-interleaved float32).
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
+    if (type != SCStreamOutputTypeAudio || !CMSampleBufferIsValid(sampleBuffer)) {
+        return;
+    }
+    CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sampleBuffer);
+    const AudioStreamBasicDescription *asbd = format ? CMAudioFormatDescriptionGetStreamBasicDescription(format) : NULL;
+    if (asbd == NULL || !(asbd->mFormatFlags & kAudioFormatFlagIsFloat) || asbd->mBitsPerChannel != 32) {
+        return;
+    }
+    CMItemCount frames = CMSampleBufferGetNumSamples(sampleBuffer);
+    if (frames <= 0) {
+        return;
+    }
+    size_t listSize = 0;
+    CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer, &listSize, NULL, 0, NULL, NULL, 0, NULL);
+    if (listSize == 0) {
+        return;
+    }
+    AudioBufferList *list = malloc(listSize);
+    if (list == NULL) {
+        return;
+    }
+    CMBlockBufferRef block = NULL;
+    OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer, NULL, list, listSize, NULL, NULL, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &block);
+    if (status == noErr) {
+        BOOL planar = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+        UInt32 sourceChannels = planar ? list->mNumberBuffers : asbd->mChannelsPerFrame;
+        size_t outChannels = (size_t)self.channels;
+        size_t bytes = (size_t)frames * outChannels * sizeof(float);
+        float *out = malloc(bytes);
+        if (out != NULL && sourceChannels > 0) {
+            for (CMItemCount frame = 0; frame < frames; frame++) {
+                for (size_t channel = 0; channel < outChannels; channel++) {
+                    UInt32 from = channel < sourceChannels ? (UInt32)channel : sourceChannels - 1;
+                    float value = 0;
+                    if (planar) {
+                        const float *data = list->mBuffers[from].mData;
+                        if (data != NULL && (size_t)frame * sizeof(float) < list->mBuffers[from].mDataByteSize) {
+                            value = data[frame];
+                        }
+                    } else {
+                        const float *data = list->mBuffers[0].mData;
+                        size_t at = (size_t)frame * sourceChannels + from;
+                        if (data != NULL && at * sizeof(float) < list->mBuffers[0].mDataByteSize) {
+                            value = data[at];
+                        }
+                    }
+                    out[(size_t)frame * outChannels + channel] = value;
+                }
+            }
+            self.lastAudio = CFAbsoluteTimeGetCurrent();
+            struct iovec part = {out, bytes};
+            B2OWriteAll(&part, 1);
+            if (!self.announced) {
+                self.announced = YES;
+                B2OLog(@"First audio sent.");
+            }
+        }
+        free(out);
+    }
+    if (block != NULL) {
+        CFRelease(block);
+    }
+    free(list);
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    B2OLog(@"Audio capture stopped: %@", error.localizedDescription ?: @"unknown reason");
+    exit(B2OIsPermissionError(error) ? B2OExitPermission : B2OExitFailed);
+}
+
+@end
+
+API_AVAILABLE(macos(13.0))
+static int B2OCaptureAudio(long pid, long sampleRate, long channels) {
+    if (!CGPreflightScreenCaptureAccess()) {
+        B2OLog(@"Screen Recording permission is not granted to Browser2ONVIF.");
+        return B2OExitPermission;
+    }
+    NSError *error = nil;
+    SCShareableContent *content = B2OFetchContent(NO, &error);
+    if (content == nil) {
+        B2OLog(@"Could not list apps: %@", error.localizedDescription);
+        return B2OIsPermissionError(error) ? B2OExitPermission : B2OExitFailed;
+    }
+    static B2OAudioCapturer *capturer;
+    capturer = [[B2OAudioCapturer alloc] init];
+    capturer.rootPID = (pid_t)pid;
+    capturer.sampleRate = sampleRate;
+    capturer.channels = channels;
+    int status = [capturer startWithContent:content];
+    if (status != B2OExitOK) {
+        return status;
+    }
+    static dispatch_source_t signalSources[2];
+    int signals[2] = {SIGTERM, SIGINT};
+    for (int index = 0; index < 2; index++) {
+        signal(signals[index], SIG_IGN);
+        signalSources[index] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)signals[index], 0,
+                                                      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+        dispatch_source_set_event_handler(signalSources[index], ^{
+            exit(B2OExitOK);
+        });
+        dispatch_resume(signalSources[index]);
+    }
+    CFRunLoopRun();
+    return B2OExitOK;
+}
+
 // Quits when the parent closes our stdin, so a crashed engine never leaves a capture running.
 static void B2OWatchStdin(void) {
     static dispatch_source_t source;
@@ -775,6 +1087,7 @@ static void B2OUsage(void) {
     fputs("usage: b2o-screencap --check-permission | --request-permission | --list\n"
           "       b2o-screencap --capture-display <id> [options]\n"
           "       b2o-screencap --capture-window <id> [--app <bundle id or name>] [--title <text>] [options]\n"
+          "       b2o-screencap --capture-audio-pid <pid> [--sample-rate <8000-48000>] [--channels <1-2>]\n"
           "options: --fps <5-30> --width <W> --height <H> --quality <0.1-1.0> --no-cursor --exit-on-stdin-eof\n",
           stderr);
 }
@@ -799,6 +1112,48 @@ int main(int argc, const char *argv[]) {
             BOOL granted = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess();
             B2OPrintJSON(@{@"granted" : @(granted)});
             return B2OExitOK;
+        }
+
+        if (strcmp(command, "--capture-audio-pid") == 0) {
+            long pid = 0;
+            long sampleRate = 48000;
+            long channels = 2;
+            BOOL watch = NO;
+            if (argc < 3 || !B2OParseLong(argv[2], 2, 99999999, &pid)) {
+                B2OLog(@"--capture-audio-pid needs a process id.");
+                return B2OExitUsage;
+            }
+            for (int at = 3; at < argc; at++) {
+                const char *option = argv[at];
+                const char *value = at + 1 < argc ? argv[at + 1] : NULL;
+                BOOL ok = YES;
+                if (strcmp(option, "--sample-rate") == 0) {
+                    ok = B2OParseLong(value, 8000, 48000, &sampleRate);
+                    at++;
+                } else if (strcmp(option, "--channels") == 0) {
+                    ok = B2OParseLong(value, 1, 2, &channels);
+                    at++;
+                } else if (strcmp(option, "--exit-on-stdin-eof") == 0) {
+                    watch = YES;
+                } else {
+                    ok = NO;
+                }
+                if (!ok) {
+                    B2OLog(@"Bad or missing value for %s.", option);
+                    B2OUsage();
+                    return B2OExitUsage;
+                }
+            }
+            if (@available(macOS 13.0, *)) {
+                [NSApplication sharedApplication];
+                [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+                if (watch) {
+                    B2OWatchStdin();
+                }
+                return B2OCaptureAudio(pid, sampleRate, channels);
+            }
+            B2OLog(@"Camera audio needs macOS 13 or later.");
+            return B2OExitUnsupported;
         }
 
         BOOL list = strcmp(command, "--list") == 0;

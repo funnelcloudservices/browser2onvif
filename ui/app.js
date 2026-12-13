@@ -258,7 +258,9 @@
     shield.append(shieldPath);
     protectBadge.append(shield, el('span', '', 'Protect'));
     protectBadge.hidden = true;
-    titleWrap.append(el('span', 'status-dot'), el('h3', 'card-name'), protectBadge);
+    const audioBadge = el('span', 'audio-badge', 'Audio');   // shown for cameras with "Include audio" on
+    audioBadge.hidden = true;
+    titleWrap.append(el('span', 'status-dot'), el('h3', 'card-name'), protectBadge, audioBadge);
     const stateLabel = el('span', 'card-state');
     head.append(titleWrap, stateLabel);
 
@@ -353,6 +355,14 @@
     const dot = $('.status-dot', card);
     dot.className = 'status-dot ' + cam.state;
     $('.card-name', card).textContent = cam.name;
+    const audioBadge = $('.audio-badge', card);
+    if (audioBadge) {
+      audioBadge.hidden = !cam.audio;
+      const bad = cam.audio_state === 'error' || cam.audio_state === 'unavailable';
+      audioBadge.classList.toggle('warn', bad);
+      audioBadge.title = bad ? ('Audio: ' + (cam.audio_detail || 'not available') + ' Video is not affected.')
+        : (cam.audio_state === 'running' ? 'Audio is streaming' : 'Audio is on for this camera');
+    }
     const stateLabel = $('.card-state', card);
     stateLabel.textContent = STATE_LABEL[cam.state] || cam.state;
     stateLabel.className = 'card-state ' + cam.state;
@@ -1356,6 +1366,7 @@
     $('#camFit').addEventListener('change', () => { if (ovFrameCam) showOvFrame(!$('#ovFrame').hidden); });
     ['#camRes', '#camWidth', '#camHeight'].forEach((sel) => $(sel).addEventListener('input', renderOvPreview));
     $('#camRes').addEventListener('change', renderOvPreview);
+    $('#camAudio').addEventListener('change', syncAudioRow);
   }
 
   function openModal(cam) {
@@ -1368,6 +1379,9 @@
     $('#camViewOnly').checked = cam ? !!cam.view_only : false;
     $('#camDedicated').checked = cam ? !!cam.dedicated_ip : true;
     fillAutoRefresh(cam);
+    $('#camAudio').checked = cam ? !!cam.audio : false;
+    $('#camAudioGain').value = cam && cam.audio_gain_db ? cam.audio_gain_db : 0;
+    syncAudioRow();
     const kind = (cam && cam.source_type) || 'webpage';
     fillStreamControls();
     picker.fpsKind = kind === 'webpage' ? 'webpage' : 'screen';
@@ -1408,7 +1422,7 @@
     const name = $('#camName').value.trim();
     const dedicated = $('#camDedicated').checked;
     if (kind === 'webpage') {
-      const body = Object.assign({ name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated, overlays: overlayBody() }, autoRefreshBody(), streamBody());
+      const body = Object.assign({ name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated, overlays: overlayBody() }, autoRefreshBody(), streamBody(), audioBody());
       if (!body.name || !body.url) throw new Error('Name and webpage are both required.');
       return body;
     }
@@ -1419,6 +1433,20 @@
     const overlays = overlayBody();
     if (kind === 'display') return Object.assign({ source_type: 'display', name, display_id: sel.id, display_name: sel.name, dedicated_ip: dedicated, overlays }, stream);
     return Object.assign({ source_type: 'window', name, window_id: sel.id, app_name: sel.app, bundle_id: sel.bundle_id, window_title: sel.title, dedicated_ip: dedicated, overlays }, stream);
+  }
+
+  // Optional per-camera audio: only sent as "on" when the switch is on, so cameras without audio keep their old entry.
+  function audioBody() {
+    if (!$('#camAudio').checked) return { audio: false };
+    const gain = Math.max(-20, Math.min(20, parseInt($('#camAudioGain').value, 10) || 0));
+    return { audio: true, audio_gain_db: gain };
+  }
+
+  function syncAudioRow() {
+    $('#camAudioGainRow').hidden = !$('#camAudio').checked;
+    const info = (lastState && lastState.audio) || { available: true };
+    $('#camAudioDesc').textContent = info.available ? 'Send this page’s sound with the video (AAC). Off = video only, as before.'
+      : (info.reason || 'Audio is not supported here yet.') + ' Video still works.';
   }
 
   function streamBody() {
@@ -2538,7 +2566,9 @@
   }
 
   // ---------- state sync ----------
+  let lastState = null;   // newest /api/state (audio availability for the camera form)
   function applyState(data, initial) {
+    lastState = arguments[0] || lastState;
     if (!data) return;
     applyPlatform(data.platform);
     state.cameras = data.cameras || [];

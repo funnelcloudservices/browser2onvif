@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
+import audio
 import onvif_credentials
 import platform_compat
 import process_guard
@@ -73,6 +74,16 @@ MEDIA_ACTIONS = {
     "GetOSDs",
     "GetAudioSources",
     "GetAudioEncoderConfigurations",
+    "GetAudioEncoderConfiguration",
+    "GetAudioSourceConfigurations",
+    "GetAudioSourceConfiguration",
+    "GetCompatibleAudioEncoderConfigurations",
+    "GetCompatibleAudioSourceConfigurations",
+    "GetAudioEncoderConfigurationOptions",
+    "GetAudioOutputs",
+    "SetAudioEncoderConfiguration",
+    "AddAudioEncoderConfiguration",
+    "AddAudioSourceConfiguration",
     "SetVideoEncoderConfiguration",
     "SetVideoSourceConfiguration",
     "AddVideoEncoderConfiguration",
@@ -289,8 +300,8 @@ def _respond(action, camera):
         "GetWsdlUrl": _wsdl,
         "GetRelayOutputs": _relays,
         "SystemReboot": _reboot,
-        "GetProfiles": lambda: _profiles(False),
-        "GetProfile": lambda: _profiles(True),
+        "GetProfiles": lambda: _profiles(False, camera),
+        "GetProfile": lambda: _profiles(True, camera),
         "GetVideoSources": _video_sources,
         "GetVideoSourceConfigurations": _video_source_configs,
         "GetVideoSourceConfiguration": _video_source_configs,
@@ -303,8 +314,17 @@ def _respond(action, camera):
         "GetSnapshotUri": lambda: _snapshot_uri(camera),
         "GetOSDOptions": _osd_options,
         "GetOSDs": _osds,
-        "GetAudioSources": _empty_media("GetAudioSources"),
-        "GetAudioEncoderConfigurations": _empty_media("GetAudioEncoderConfigurations"),
+        "GetAudioSources": lambda: _audio_sources(camera),
+        "GetAudioSourceConfigurations": lambda: _audio_list(camera, "GetAudioSourceConfigurations", _audio_source_config),
+        "GetAudioSourceConfiguration": lambda: _audio_single(camera, "GetAudioSourceConfiguration", _audio_source_config),
+        "GetCompatibleAudioSourceConfigurations": lambda: _audio_list(camera, "GetCompatibleAudioSourceConfigurations",
+                                                                      _audio_source_config),
+        "GetAudioEncoderConfigurations": lambda: _audio_list(camera, "GetAudioEncoderConfigurations", _audio_encoder_config),
+        "GetAudioEncoderConfiguration": lambda: _audio_single(camera, "GetAudioEncoderConfiguration", _audio_encoder_config),
+        "GetCompatibleAudioEncoderConfigurations": lambda: _audio_list(camera, "GetCompatibleAudioEncoderConfigurations",
+                                                                       _audio_encoder_config),
+        "GetAudioEncoderConfigurationOptions": lambda: _audio_encoder_options(camera),
+        "GetAudioOutputs": _empty_media("GetAudioOutputs"),
     }
     if action not in builders and action.endswith("Request"):
         # Protect sends GetServicesRequest. The handlers are named GetServices.
@@ -516,16 +536,84 @@ def _reboot():
     return """<tds:SystemRebootResponse><tds:Message>Browser2ONVIF stays running.</tds:Message></tds:SystemRebootResponse>"""
 
 
-def _profiles(single=False):
+def _profiles(single=False, camera=None):
     response = "GetProfileResponse" if single else "GetProfilesResponse"
     item = "Profile" if single else "Profiles"
+    has_audio = _has_audio(camera)
+    # ONVIF Profile element order: VideoSource, AudioSource, VideoEncoder, AudioEncoder.
     return f"""<trt:{response}>
       <trt:{item} token="profile_1" fixed="true">
         <tt:Name>Main</tt:Name>
         {_source_config()}
+        {_audio_source_config() if has_audio else ""}
         {_encoder_config()}
+        {_audio_encoder_config() if has_audio else ""}
       </trt:{item}>
     </trt:{response}>"""
+
+
+# ---- optional audio (camera "audio": true and supported on this computer; see audio.py) ----
+def _has_audio(camera):
+    return bool(getattr(camera, "audio_on", False))
+
+
+def _audio_sources(camera):
+    if not _has_audio(camera):
+        return "<trt:GetAudioSourcesResponse/>"
+    return f"""<trt:GetAudioSourcesResponse>
+      <trt:AudioSources token="asrc_1"><tt:Channels>{audio.CHANNELS}</tt:Channels></trt:AudioSources>
+    </trt:GetAudioSourcesResponse>"""
+
+
+def _audio_list(camera, name, build):
+    if not _has_audio(camera):
+        return f"<trt:{name}Response/>"
+    return f"<trt:{name}Response>{build('Configurations')}</trt:{name}Response>"
+
+
+def _audio_single(camera, name, build):
+    if not _has_audio(camera):
+        return f"<trt:{name}Response/>"
+    return f"<trt:{name}Response>{build('Configuration')}</trt:{name}Response>"
+
+
+def _audio_source_config(tag=None):
+    element = f"trt:{tag}" if tag else "tt:AudioSourceConfiguration"
+    return f"""<{element} token="asrc_cfg_1">
+          <tt:Name>Page audio</tt:Name>
+          <tt:UseCount>1</tt:UseCount>
+          <tt:SourceToken>asrc_1</tt:SourceToken>
+        </{element}>"""
+
+
+def _audio_encoder_config(tag=None):
+    element = f"trt:{tag}" if tag else "tt:AudioEncoderConfiguration"
+    return f"""<{element} token="aenc_1">
+          <tt:Name>AAC</tt:Name>
+          <tt:UseCount>1</tt:UseCount>
+          <tt:Encoding>AAC</tt:Encoding>
+          <tt:Bitrate>{audio.BITRATE_KBPS}</tt:Bitrate>
+          <tt:SampleRate>{audio.SAMPLE_RATE // 1000}</tt:SampleRate>
+          <tt:Multicast>
+            <tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>
+            <tt:Port>0</tt:Port><tt:TTL>1</tt:TTL><tt:AutoStart>false</tt:AutoStart>
+          </tt:Multicast>
+          <tt:SessionTimeout>PT60S</tt:SessionTimeout>
+        </{element}>"""
+
+
+def _audio_encoder_options(camera):
+    if not _has_audio(camera):
+        return "<trt:GetAudioEncoderConfigurationOptionsResponse/>"
+    return f"""<trt:GetAudioEncoderConfigurationOptionsResponse>
+      <trt:Options>
+        <tt:Options>
+          <tt:Encoding>AAC</tt:Encoding>
+          <tt:BitrateList><tt:Items>{audio.BITRATE_KBPS}</tt:Items></tt:BitrateList>
+          <tt:SampleRateList><tt:Items>{audio.SAMPLE_RATE // 1000}</tt:Items></tt:SampleRateList>
+        </tt:Options>
+      </trt:Options>
+    </trt:GetAudioEncoderConfigurationOptionsResponse>"""
 
 
 def _video_sources():

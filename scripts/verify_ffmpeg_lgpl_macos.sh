@@ -51,6 +51,8 @@ echo "ok: LGPL v2.1+ build, no GPL / nonfree / external codec libraries"
 # 4) VideoToolbox hardware H.264
 grep -q -- "--enable-videotoolbox" <<< "$info" || fail "built without --enable-videotoolbox"
 "$BIN" -hide_banner -encoders 2>/dev/null | grep -q "h264_videotoolbox" || fail "h264_videotoolbox encoder missing"
+"$BIN" -hide_banner -encoders 2>/dev/null | grep -qE " aac +" || fail "aac encoder missing (per-camera audio)"
+"$BIN" -hide_banner -muxers 2>/dev/null | grep -qE " adts +" || fail "adts muxer missing (per-camera audio)"
 echo "ok: h264_videotoolbox is built in"
 
 # 5) a short real H.264 encode (hosted CI VMs may lack a hardware encoder: warn, do not fail)

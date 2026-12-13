@@ -44,6 +44,8 @@ tar -xf "$TARBALL" -C "$WORK"
 #   in : image2pipe (+ jpeg_pipe) demuxer, mjpeg decoder/parser, pipe/file protocols, lavfi input device
 #   mid: scale + pad + format filters (letterboxing), lavfi sources testsrc/color for self-tests
 #   out: raw Annex-B H.264 on a pipe (h264 muxer), plus the null muxer for encoder probes
+#   audio (optional per-camera "Include audio", audio.py): raw float32 PCM in (pcm_f32le), volume + resampling,
+#        FFmpeg's own LGPL AAC-LC encoder, ADTS out on a pipe
 CONFIGURE=(
   --disable-everything --disable-autodetect --disable-network --disable-doc --disable-debug
   --disable-ffplay --disable-ffprobe --disable-shared --enable-static
@@ -57,6 +59,8 @@ CONFIGURE=(
   --enable-bsf=h264_mp4toannexb,extract_extradata,dump_extra
   --enable-muxer=h264,null
   --enable-encoder=mjpeg
+  --enable-swresample --enable-demuxer=pcm_f32le --enable-decoder=pcm_f32le --enable-encoder=aac
+  --enable-muxer=adts --enable-filter=aresample,aformat,anull,volume
 )
 if [[ "$(uname -s)" == "Darwin" ]]; then
   export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"

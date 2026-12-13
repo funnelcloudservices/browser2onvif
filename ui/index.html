@@ -402,6 +402,14 @@
           <div><div class="setting-title">View only</div><div class="setting-desc">Block clicks in the Chrome window.</div></div>
           <span class="switch"><input id="camViewOnly" type="checkbox"><span class="slider"></span></span>
         </label>
+        <label class="setting compact webpage-only">
+          <div><div class="setting-title">Include audio</div><div class="setting-desc" id="camAudioDesc">Send this page&rsquo;s sound with the video (AAC). Off = video only, as before.</div></div>
+          <span class="switch"><input id="camAudio" type="checkbox"><span class="slider"></span></span>
+        </label>
+        <label class="setting compact webpage-only" id="camAudioGainRow" hidden>
+          <div><div class="setting-title">Audio gain</div><div class="setting-desc">Boost or lower the captured sound, &minus;20 to +20 dB.</div></div>
+          <span class="gain-input"><input id="camAudioGain" type="number" min="-20" max="20" step="1" value="0" style="width:64px"> dB</span>
+        </label>
         <label class="setting compact">
           <div><div class="setting-title">Dedicated IP address</div><div class="setting-desc">Give this camera its own address in .200&ndash;.230.</div></div>
           <span class="switch"><input id="camDedicated" type="checkbox" checked><span class="slider"></span></span>

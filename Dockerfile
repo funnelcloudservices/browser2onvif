@@ -32,12 +32,13 @@ ENV PYTHONUNBUFFERED=1 \
     HOME=/var/lib/b2o
 
 # chromium + fonts render the pages, ffmpeg encodes H.264, tini reaps Chromium's child processes, procps gives ps
-# (used to find leftover Chromium). mesa-va-drivers = VA-API for AMD / Intel (Gallium); intel-media-va-driver =
+# (used to find leftover Chromium). pulseaudio + pulseaudio-utils: optional per-camera audio (a private daemon with one
+# null sink per camera; started only when a camera has "Include audio" on). mesa-va-drivers = VA-API for AMD / Intel (Gallium); intel-media-va-driver =
 # modern Intel QuickSync (amd64 only). curl is not installed: the HEALTHCHECK is a tiny Python script.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        chromium ffmpeg tini procps ca-certificates \
+        chromium ffmpeg tini procps ca-certificates pulseaudio pulseaudio-utils \
         fonts-liberation fonts-dejavu-core fonts-noto-color-emoji \
         mesa-va-drivers; \
     if [ "${TARGETARCH:-amd64}" = "amd64" ]; then apt-get install -y --no-install-recommends intel-media-va-driver || true; fi; \

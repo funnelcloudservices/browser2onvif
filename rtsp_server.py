@@ -1,4 +1,4 @@
-"""Small RTSP server that publishes one H.264 stream over TCP or UDP."""
+"""Small RTSP server that publishes one H.264 stream (plus optional AAC audio, track2) over TCP or UDP."""
 
 import collections
 import random
@@ -8,6 +8,7 @@ import struct
 import threading
 import time
 
+import audio as audio_codec
 import platform_compat
 import process_guard
 
@@ -18,6 +19,7 @@ MAX_CLIENTS = 16               # simultaneous RTSP connections per camera
 SETUP_IDLE_SECONDS = 30        # a connection that has not started playing must keep talking
 READ_TIMEOUT = 2.0             # socket timeout for sends/reads
 MAX_QUEUE = 2000
+RTCP_INTERVAL = 5.0         # seconds between RTCP sender reports (sent only when audio is on)
 
 
 def _find_starts(buf):
@@ -96,6 +98,13 @@ class _Client:
         self.playing = False
         self.udp_port = None
         self.udp_socket = None
+        # Audio (track2), only when the camera has audio and the client SETUPs it.
+        self.audio_setup = False
+        self.audio_channel = 2
+        self.audio_udp_port = None
+        self.audio_udp_socket = None
+        self.video_channel = 0
+        self.last_report = 0.0
         self.queue = collections.deque()
         self.lock = threading.Lock()
         self.buf = b""
@@ -150,6 +159,15 @@ class _Client:
             except OSError:
                 pass
 
+    def close_audio_udp(self):
+        sock, self.audio_udp_socket = self.audio_udp_socket, None
+        self.audio_udp_port = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
 
 class RtspServer:
     def __init__(self, port, advertised_ip, log):
@@ -173,6 +191,16 @@ class RtspServer:
         self.gop = []
         self.sps = []
         self.pps = []
+        # Optional AAC audio track (camera "audio": true). Off = the SDP and every reply are exactly as before.
+        self.audio = False
+        self.audio_rate = audio_codec.SAMPLE_RATE
+        self.audio_channels = audio_codec.CHANNELS
+        self.audio_sequence = random.randint(1, 1000)
+        self.audio_ssrc = random.randint(1, 0xFFFFFFFF)
+        self.audio_timestamp = random.randint(0, 0xFFFFFFFF)
+        self._audio_clock = None   # (monotonic at the first frame, timestamp then)
+        self.video_packets = self.video_octets = 0
+        self.audio_packets = self.audio_octets = 0
 
     @property
     def url(self):
@@ -219,6 +247,8 @@ class RtspServer:
                 if nal_type in (1, 5):
                     self.timestamp = (self.timestamp + int(90000 / self.fps)) & 0xFFFFFFFF
                 packets, self.sequence = packetize(nal, self.sequence, self.timestamp, self.ssrc)
+                self.video_packets += len(packets)
+                self.video_octets += sum(len(packet) - 12 for packet in packets)
                 if nal_type == 7:
                     self.sps = packets
                 elif nal_type == 8:
@@ -233,6 +263,40 @@ class RtspServer:
                     clients = [client for client in self.clients if client.playing]
                 for client in clients:
                     client.enqueue(packets)
+
+    def feed_audio(self, frame, now=None):
+        """One raw AAC frame (ADTS header removed). RTP time follows the sample count and is re-anchored to the wall
+        clock after a capture gap, so audio does not fall behind the video after a hiccup."""
+        if not self.audio or not frame:
+            return
+        now = time.monotonic() if now is None else now
+        with self.feed_lock:
+            if self._audio_clock is None:
+                self._audio_clock = (now, self.audio_timestamp)
+            else:
+                self.audio_timestamp = (self.audio_timestamp + audio_codec.SAMPLES_PER_FRAME) & 0xFFFFFFFF
+                start, base = self._audio_clock
+                expected = (base + int((now - start) * self.audio_rate)) & 0xFFFFFFFF
+                behind = (expected - self.audio_timestamp) & 0xFFFFFFFF
+                if self.audio_rate // 4 < behind < 0x80000000:   # more than 250 ms behind: a gap, jump ahead
+                    self.audio_timestamp = expected
+            packet, self.audio_sequence = audio_codec.packetize_aac(frame, self.audio_sequence, self.audio_timestamp,
+                                                                    self.audio_ssrc)
+            self.audio_packets += 1
+            self.audio_octets += len(packet) - 12
+            with self.client_lock:
+                clients = [client for client in self.clients if client.playing and client.audio_setup]
+            for client in clients:
+                client.enqueue([(2, packet)])
+
+    def _sender_reports(self, client, now=None):
+        """RTCP SRs tie both tracks' RTP clocks to one wall clock so players can line audio up with video."""
+        reports = [(1, audio_codec.rtcp_sender_report(self.ssrc, self.timestamp, self.video_packets,
+                                                      self.video_octets, now))]
+        if client.audio_setup:
+            reports.append((3, audio_codec.rtcp_sender_report(self.audio_ssrc, self.audio_timestamp,
+                                                              self.audio_packets, self.audio_octets, now)))
+        return reports
 
     def _accept_loop(self):
         while self.running and self.sock is not None:
@@ -287,6 +351,8 @@ class RtspServer:
                         break
                 if client.playing:
                     self._send_queued(client)
+                    if self.audio:
+                        self._send_reports(client)
                 elif time.monotonic() - client.last_activity > SETUP_IDLE_SECONDS:
                     break
         except Exception as error:  # never let one bad client kill its thread noisily
@@ -350,6 +416,8 @@ class RtspServer:
                 ),
                 body=sdp,
             )
+        elif method == "SETUP" and self.audio and _is_audio_track(url):
+            self._setup_audio(client, cseq, headers.get("transport", ""))
         elif method == "SETUP":
             transport = headers.get("transport", "")
             if "TCP" in transport.upper() or "interleaved" in transport.lower():
@@ -392,7 +460,10 @@ class RtspServer:
                 extra=(
                     f"Session: {client.session}\r\n"
                     "Range: npt=0.000-\r\n"
-                    f"RTP-Info: url={self.url}/track1;seq={self.sequence};rtptime={self.timestamp}\r\n"
+                    f"RTP-Info: url={self.url}/track1;seq={self.sequence};rtptime={self.timestamp}"
+                    + (f",url={self.url}/track2;seq={self.audio_sequence};rtptime={self.audio_timestamp}"
+                       if client.audio_setup else "")
+                    + "\r\n"
                 ),
             )
             self.log(f"RTSP client playing {self.url} from {client.address[0]}")
@@ -404,6 +475,32 @@ class RtspServer:
         else:
             self._reply(client, cseq, code=405, reason="Method Not Allowed")
         return True
+
+    def _setup_audio(self, client, cseq, transport):
+        if "TCP" in transport.upper() or "interleaved" in transport.lower():
+            client.close_audio_udp()
+            channel = _interleaved(transport)
+            client.audio_channel = 2 if channel is None or channel in (0, 1) else channel
+            chosen = f"RTP/AVP/TCP;unicast;interleaved={client.audio_channel}-{client.audio_channel + 1}"
+        else:
+            ports = _client_ports(transport)
+            if not ports:
+                self._reply(client, cseq, code=461, reason="Unsupported Transport")
+                return
+            client.close_audio_udp()
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                if self.advertised_ip:
+                    udp.bind((platform_compat.server_bind_ip(self.advertised_ip), 0))
+            except OSError:
+                udp.close()
+                self._reply(client, cseq, code=500, reason="Internal Server Error")
+                return
+            client.audio_udp_socket = udp
+            client.audio_udp_port = ports[0]
+            chosen = f"RTP/AVP;unicast;client_port={ports[0]}-{ports[1]};server_port={self.port + 2}-{self.port + 3}"
+        client.audio_setup = True
+        self._reply(client, cseq, extra=f"Transport: {chosen}\r\nSession: {client.session};timeout=60\r\n")
 
     def _reply(self, client, cseq, code=200, reason="OK", extra="", body=b""):
         if isinstance(body, str):
@@ -426,6 +523,10 @@ class RtspServer:
             if packet is None:
                 break
             sent += 1
+            if isinstance(packet, tuple):   # (2, audio RTP packet)
+                if not self._send_audio(client, packet[1]):
+                    break
+                continue
             try:
                 if client.udp_port:
                     client.udp_socket.sendto(packet, (client.address[0], client.udp_port))
@@ -436,7 +537,43 @@ class RtspServer:
                 client.playing = False
                 break
 
+    def _send_audio(self, client, packet, channel=None):
+        try:
+            if client.audio_udp_port and channel is None:
+                client.audio_udp_socket.sendto(packet, (client.address[0], client.audio_udp_port))
+            elif client.audio_udp_port:
+                client.audio_udp_socket.sendto(packet, (client.address[0], client.audio_udp_port + 1))
+            else:
+                chan = client.audio_channel if channel is None else client.audio_channel + 1
+                client.conn.sendall(b"$" + bytes([chan & 0xFF]) + struct.pack("!H", len(packet)) + packet)
+            return True
+        except (OSError, socket.timeout, AttributeError):
+            client.playing = False
+            return False
+
+    def _send_reports(self, client):
+        """Audio cameras only: RTCP SR for each set-up track every few seconds (RTCP channel / port = RTP + 1)."""
+        now = time.monotonic()
+        if not self.audio or now - client.last_report < RTCP_INTERVAL:
+            return
+        client.last_report = now
+        for channel, report in self._sender_reports(client):
+            try:
+                if channel == 3:
+                    self._send_audio(client, report, channel=channel)
+                elif client.udp_port:
+                    client.udp_socket.sendto(report, (client.address[0], client.udp_port + 1))
+                else:
+                    client.conn.sendall(b"$" + bytes([1]) + struct.pack("!H", len(report)) + report)
+            except (OSError, socket.timeout):
+                pass
+
     def _sdp(self):
+        if self.audio:
+            return self._sdp_video() + audio_codec.sdp_media(self.audio_rate, self.audio_channels)
+        return self._sdp_video()
+
+    def _sdp_video(self):
         return (
             "v=0\r\n"
             f"o=- 0 0 IN IP4 {self.advertised_ip}\r\n"
@@ -457,6 +594,7 @@ class RtspServer:
         except OSError:
             pass
         client.close_udp()
+        client.close_audio_udp()
         for sock in (client.wake_r, client.wake_w):
             try:
                 sock.close()
@@ -487,4 +625,19 @@ def _client_ports(transport):
             if not (1024 <= first <= 65535 and 1024 <= second <= 65535):
                 return None
             return first, second
+    return None
+
+
+def _is_audio_track(url):
+    return url.rstrip("/").endswith("track2")
+
+
+def _interleaved(transport):
+    for item in transport.split(";"):
+        item = item.strip()
+        if item.lower().startswith("interleaved="):
+            try:
+                return int(item.split("=", 1)[1].split("-")[0])
+            except ValueError:
+                return None
     return None

@@ -53,6 +53,7 @@ import nvr_integrations  # noqa: E402
 import onvif_credentials  # noqa: E402
 import overlays  # noqa: E402
 import auto_refresh  # noqa: E402
+import audio  # noqa: E402
 import platform_compat  # noqa: E402
 import ui_state  # noqa: E402
 import unifi  # noqa: E402
@@ -322,6 +323,11 @@ class Controller:
                 "dedicated_ip": bool(spec.get("dedicated_ip", True)),
                 "overlays": overlays.normalize_overlays(spec.get("overlays")),
                 "auto_refresh": auto_refresh_info(spec, runtime),
+                "audio": audio.enabled(spec),
+                "audio_gain_db": audio.gain_db(spec),
+                "audio_state": getattr(runtime, "audio_state", "off") if (runtime and live)
+                               else ("idle" if audio.enabled(spec) else "off"),
+                "audio_detail": getattr(runtime, "audio_detail", "") if (runtime and live) else "",
                 "mode": f"{camera.screen_fps(spec)} fps" if screen else app_core.mode_text(spec),
                 "resolution": "{}\u00d7{} @ {} fps".format(*camera.stream_size(spec), camera.stream_fps(spec)),
                 "state": state,
@@ -356,6 +362,7 @@ class Controller:
             "log_path": app_core.log_path(),
             "platform": platform_compat.platform_info(),
             "overlays": dict(zip(("available", "reason"), overlays.available())),
+            "audio": dict(zip(("available", "reason"), audio.supported("webpage", camera.screencap_path()))),
         }
         if include_logs:
             data["logs"] = list(self.logs)
@@ -390,6 +397,7 @@ class Controller:
         }
         spec.update(auto_refresh.clean_settings(body))   # only keys the form sent; older entries stay as they were
         Controller.add_stream_settings(spec, body, "webpage")
+        spec.update(audio.clean_settings(body))   # stored only when audio is on: older entries keep their shape
         return Controller.add_overlays(spec, body)
 
     @staticmethod
@@ -537,7 +545,7 @@ class Controller:
                 updated["assigned_ip"] = spec["assigned_ip"]   # keep the pinned address across edits
             if live and not self.stream_only_change(spec, updated):
                 raise RuntimeError("Stop this camera before changing its source, name or network settings. "
-                                   "Resolution, frame rate, fit, overlays and auto-refresh can be changed while it runs.")
+                                   "Resolution, frame rate, fit, overlays, auto-refresh and audio can be changed while it runs.")
             auto_only = live and self.auto_refresh_only_change(spec, updated)
             cameras = self.config["cameras"]
             for index, item in enumerate(cameras):
@@ -582,7 +590,7 @@ class Controller:
         overlays.delete_asset(name)
         self.log("Deleted an overlay image.")
 
-    STREAM_KEYS = ("width", "height", "fps", "fit", "overlays") + auto_refresh.KEYS
+    STREAM_KEYS = ("width", "height", "fps", "fit", "overlays", "audio", "audio_gain_db") + auto_refresh.KEYS
 
     @staticmethod
     def auto_refresh_only_change(old, new):

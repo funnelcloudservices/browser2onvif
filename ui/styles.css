@@ -312,6 +312,13 @@ h2 { font-size: 16px; font-weight: 650; margin: 0 0 14px; }
   font-size: 10.5px; font-weight: 650; letter-spacing: 0.02em; line-height: 1; white-space: nowrap;
   color: var(--adopt); background: var(--adopt-soft); border: 1px solid var(--adopt-border); }
 .protect-badge svg { width: 10px; height: 10px; }
+/* Optional per-camera audio */
+.audio-badge { flex: none; display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 650; letter-spacing: 0.02em; line-height: 1; white-space: nowrap;
+  color: var(--accent); background: var(--accent-soft); }
+.audio-badge.warn { color: var(--warn); background: var(--warn-soft); }
+.gain-input { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+
 .protect-badge.offline { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
 .protect-badge[hidden] { display: none; }
 .card-state { font-size: 11px; font-weight: 600; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.05em; }

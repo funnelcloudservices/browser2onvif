@@ -21,6 +21,7 @@ import urllib.parse
 import zlib
 
 import auto_refresh
+import audio
 import camera_windows
 import cdp
 import netutil
@@ -587,6 +588,10 @@ class CameraRuntime:
         self.onvif = None
         self._primary_ip = None
         self.rtsp = None
+        self._audio = None          # AudioPipeline while this camera's audio is captured
+        self._audio_sink = None     # (pulse env, module id) for Docker / headless Linux
+        self.audio_on = False       # audio is advertised (ONVIF + RTSP SDP) for this run
+        self.audio_detail = ""      # why audio is off / failing, shown in the camera list
         self.frames = 0
         self._next_frame = 0.0
         # Window-follow state for visible Chrome windows (see _poll_window).
@@ -609,6 +614,8 @@ class CameraRuntime:
         self.latest_jpeg = b""  # a frame of the old size must never reach the new encoder
         self.overlays = overlays.OverlayCompositor.from_spec(spec, log=self.log)   # an edited overlay set applies on restart
         self._viewport = (self.width, self.height)
+        self.audio_wanted = audio.enabled(spec)
+        self.audio_gain = audio.gain_db(spec)
         self.name = spec.get("name", getattr(self, "name", ""))
         settings = auto_refresh.settings_from_spec(spec)   # defaults for entries saved before auto-refresh existed
         if self.__dict__.get("_watchdog") is None:
@@ -793,6 +800,15 @@ class CameraRuntime:
         self.rtsp.fps = self.fps
         self.rtsp.level_idc = self.level_idc
         self.rtsp.should_stop = self._stop.is_set
+        self.audio_on, self.audio_detail = False, ""
+        if self.audio_wanted:   # optional per-camera audio (audio.py); off = SDP / ONVIF exactly as before
+            ok, reason = audio.supported(self.source_type, screencap_path() if sys.platform == "darwin" else None)
+            if ok:
+                self.audio_on = True
+            else:
+                self.audio_detail = reason
+                self.log(f"{self.name}: audio is off ({reason}). Video is not affected.")
+        self.rtsp.audio = self.audio_on
         self._listen(self.rtsp.start, self.rtsp_port)
         self.onvif = onvif_server.OnvifServer(self, self.log)
         self._listen(lambda: self.onvif.start(should_stop=self._stop.is_set), self.onvif_port)
@@ -914,6 +930,7 @@ class CameraRuntime:
         threading.Thread(target=self._read_ffmpeg_log, name=f"fflog-{self.name}", daemon=True).start()
         self._browser_path = browser
         self._launch_browser(browser)
+        self._start_audio(binary)   # optional; no-op unless this camera has audio on and it is supported here
 
     def _launch_browser(self, browser):
         """Start the page's browser, attach over DevTools and load the page. Also the in-place relaunch after a crash
@@ -943,6 +960,76 @@ class CameraRuntime:
             self._prepare_window()
         self._apply_viewport(*self._viewport, wait=True)
         self.watchdog.mark_started(time.monotonic())
+
+    # ---- optional audio (see audio.py). Any failure here is logged and video carries on. ----
+    def _start_audio(self, binary):
+        if not self.audio_on or self._audio is not None:
+            return
+        try:
+            env = None
+            if platform_compat.linux_runtime():
+                if self._audio_sink is None:
+                    raise RuntimeError("the PulseAudio sink for this camera is not ready")
+                env = self._audio_sink[0]
+                capture = audio.pulse_capture_command(audio.sink_name(self.spec["id"]))
+            elif sys.platform == "darwin":
+                helper, first_pid = screencap_path(), self._chrome.pid
+
+                def capture(helper=helper, first_pid=first_pid):   # auto-refresh may relaunch Chrome: follow it
+                    chrome = self._chrome
+                    return audio.mac_capture_command(helper, chrome.pid if chrome is not None else first_pid)
+            else:
+                raise RuntimeError(audio.WINDOWS_MESSAGE)
+            def on_frame(frame):
+                rtsp = self.rtsp   # whichever RTSP server is up now
+                if rtsp is not None:
+                    rtsp.feed_audio(frame)
+
+            self._audio = audio.AudioPipeline(self.name, capture, audio.encoder_command(binary, self.audio_gain),
+                                              on_frame, self.log, env=env, popen_kwargs=platform_compat.popen_kwargs())
+            self._audio.start()
+            self.audio_detail = ""
+        except Exception as error:
+            self._audio = None
+            self.audio_detail = str(error)
+            self.log(f"{self.name}: audio could not start ({error}); video keeps streaming.")
+
+    def _prepare_audio_sink(self):
+        """Docker / headless Linux: this camera's Chromium plays into its own null sink. Returns env for Chromium."""
+        if not (self.audio_on and platform_compat.linux_runtime()):
+            return None
+        try:
+            env = audio.ensure_pulse(os.path.join(_support_dir(), "audio"), self.log)
+            sink = audio.sink_name(self.spec["id"])
+            if self._audio_sink is None:
+                self._audio_sink = (env, audio.create_sink(env, sink))
+            chrome_env = dict(env)
+            chrome_env["PULSE_SINK"] = sink
+            return chrome_env
+        except Exception as error:
+            self.audio_detail = str(error)
+            self.log(f"{self.name}: audio could not start ({error}); video keeps streaming.")
+            return None
+
+    def _stop_audio(self):
+        pipeline, self._audio = self._audio, None
+        if pipeline is not None:
+            pipeline.stop()
+        sink, self._audio_sink = self._audio_sink, None
+        if sink is not None:
+            audio.remove_sink(sink[0], sink[1])
+
+    @property
+    def audio_state(self):
+        """'off' (not wanted), 'unavailable', 'starting', 'running' or 'error' for the camera list."""
+        if not self.audio_wanted:
+            return "off"
+        if not self.audio_on:
+            return "unavailable" if self.audio_detail else "off"
+        pipeline = self._audio
+        if pipeline is None:
+            return "error" if self.audio_detail else "starting"
+        return {"running": "running" if pipeline.frames else "starting", "error": "error"}.get(pipeline.state, "starting")
 
     # ---- visible Chrome window: exact viewport + follow the user's resizing ----
     def _apply_viewport(self, width, height, wait=False):
@@ -1168,6 +1255,7 @@ class CameraRuntime:
         _kill_group(helper)
 
     def _shutdown_capture(self):
+        self._stop_audio()
         self._stop_helper()
         if self._cdp is not None:
             self._cdp.close()
@@ -1537,6 +1625,9 @@ class CameraRuntime:
             "--new-window",
         ]
         command += chrome_platform_args()
+        chrome_env = self._prepare_audio_sink()   # None unless this camera has audio on (Docker / headless Linux)
+        if chrome_env is not None and "--mute-audio" in command:
+            command.remove("--mute-audio")   # this camera's sound goes to its own sink, never a speaker
         if self.spec.get("headless") or chrome_forced_headless():
             # Start blank: the page is opened over CDP once the dialog guard is installed (see _start_capture).
             command += ["--headless=new", "--enable-webgl", "--ignore-gpu-blocklist", "--", "about:blank"]
@@ -1555,6 +1646,7 @@ class CameraRuntime:
                 stdout=subprocess.DEVNULL,
                 stderr=chrome_log,
                 start_new_session=True,
+                **({"env": chrome_env} if chrome_env is not None else {}),
             )
         finally:
             if chrome_log is not subprocess.DEVNULL:

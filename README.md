@@ -104,6 +104,30 @@ Browser2ONVIF cameras are discovered and adopted by Protect like real ONVIF came
 - Start your camera in Browser2ONVIF. When it appears in UniFi Protect as a third-party / ONVIF device, adopt it with the camera login **`admin` / `admin`** unless you changed it in **Settings → ONVIF Camera Credentials** (then enter the user name and password you saved there).
 - **A newly added camera may take a few minutes to appear in UniFi Protect.** Leave it running and check back.
 
+## Camera Audio (optional, per camera)
+
+Turn on **Include audio** in a webpage camera's edit form to send that page's sound (for example a police-scanner
+page) along with the video. It is **off by default**; cameras without it stream video only, exactly as before, and
+their `cameras.json` entry is unchanged. **Audio gain** (-20 to +20 dB) boosts or lowers the captured sound.
+
+- **Codec:** AAC-LC, 48 kHz mono, 64 kbps, as a second RTSP track (`track2`, RFC 3640) with RTCP sender reports for
+  A/V sync. ONVIF advertises an AAC audio source and encoder in the profile. UniFi Protect records audio from
+  third-party cameras only as AAC (G.711 is dropped); turn audio on for the camera in Protect after adopting it.
+  Protect transcodes third-party audio, which costs the console a little CPU.
+- **Protect's Stream Compatibility Mode** (camera settings, stream cog icon, added in Protect 6.x/7.x for third-party
+  cameras): set it to **Improved** for cameras with audio on. Ubiquiti does not document exactly what it changes; reports
+  say Improved makes Protect re-process the incoming stream instead of passing it through, which fixes third-party
+  streams that do not play in Standard. Third-party audio is transcoded by Protect anyway, so Improved costs little.
+  If the "Enable Audio" toggle is missing, re-adopt the camera after turning audio on here (Protect reads the ONVIF
+  audio configuration at adoption). Video-only cameras can stay on Standard.
+- **macOS (13 or later):** only that camera's Chrome is recorded (its process and its helper processes) with
+  ScreenCaptureKit, covered by the **Screen Recording** permission the app already uses. No microphone permission,
+  no virtual audio driver and no new entitlement. Chrome still plays the sound on the Mac's speakers.
+- **Docker / headless Linux:** each camera's Chromium plays into its own PulseAudio null sink inside the container.
+- **Windows:** not supported yet; the camera keeps streaming video and the form says so.
+- If audio capture fails, the video keeps streaming; the camera card shows an amber **Audio** badge with the reason
+  and the log says why. Audio retries on its own.
+
 ## Requirements
 
 - macOS 12.3+ (Apple Silicon `arm64`) — ScreenCaptureKit window/display capture requires macOS 12.3+

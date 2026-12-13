@@ -86,6 +86,14 @@ custom networks" is enabled in Settings -> Docker. Protect and other LAN devices
 | `BROWSER2ONVIF_ENCODER` | auto | Force one encoder: `h264_vaapi`, `h264_nvenc`, `libx264`, `libopenh264` |
 | `TZ` | UTC | Time zone for log timestamps |
 
+## Camera audio
+
+Webpage cameras can send their page's sound (AAC, 48 kHz mono) when **Include audio** is on in the camera form. The
+container starts a private PulseAudio daemon (no D-Bus, socket under `/data/audio`) the first time a camera with
+audio starts, gives each such camera's Chromium its own null sink, and reads it with `parec`. Nothing extra to map
+or install; cameras with audio off keep `--mute-audio` and never start PulseAudio. In UniFi Protect, set the camera's Stream Compatibility Mode to **Improved** and turn its
+audio on (see the README's Camera Audio section).
+
 ## GPU encoding
 
 The encoder is chosen per start: `h264_vaapi` (Intel QuickSync / AMD through `/dev/dri`) -> `h264_nvenc` (NVIDIA) -> software
