@@ -65,6 +65,7 @@ days = int(raw) if raw.isdigit() else {"release": 0, "beta": 60, "alpha": 30}[ch
 info = {"channel": channel, "build_date": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "expires_at": (now + datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ") if days else None}
 version = (os.environ.get("B2O_VERSION") or "").strip()
+version = version[1:] if version[:1] in ("v", "V") else version   # tag v2.0.0-alpha.4 -> 2.0.0-alpha.4
 if version:
     info["version"] = version
 with open("/app/build_info.json", "w", encoding="utf-8") as handle:

@@ -186,6 +186,7 @@ if [[ -z "$APP_PATH" ]]; then
     BUILD_ARGS=(--no-install)
     if [[ $CHANNEL_SET -eq 1 ]]; then BUILD_ARGS+=(--channel "$CHANNEL"); fi
     if [[ -n "$EXPIRES_FLAG" ]]; then BUILD_ARGS+=(--expires-days "$EXPIRES_FLAG"); fi
+    if [[ -n "$VERSION" ]]; then BUILD_ARGS+=(--version "$VERSION"); fi   # full semver -> B2OVersion
     step "Building $APP_NAME.app (build_app.sh ${BUILD_ARGS[*]})"
     "$ROOT/build_app.sh" "${BUILD_ARGS[@]}"
     APP_PATH="$ROOT/$APP_NAME.app"
@@ -210,7 +211,8 @@ read_plist() {
 }
 
 if [[ -z "$VERSION" ]]; then
-  VERSION="$(read_plist CFBundleShortVersionString)"
+  VERSION="$(read_plist B2OVersion)"   # full semver (2.0.0-alpha.4); CFBundleShortVersionString is numeric only
+  [[ -n "$VERSION" ]] || VERSION="$(read_plist CFBundleShortVersionString)"
   if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     if [[ -n "$VERSION" ]]; then warn "ignoring unusual CFBundleShortVersionString '$VERSION'"; fi
     VERSION="1.0.0"
@@ -283,6 +285,10 @@ if [[ $WANT_STAMP -eq 1 ]]; then
   step "Stamping the staged app: channel $CHANNEL, built $BUILD_DATE, $EXPIRY_NOTE"
   set_plist_string "$STAGED_PLIST" B2OBuildChannel "$CHANNEL" || die "could not write B2OBuildChannel into the staged Info.plist"
   set_plist_string "$STAGED_PLIST" B2OBuildDate "$BUILD_DATE" || die "could not write B2OBuildDate into the staged Info.plist"
+  STAMP_VERSION="${VERSION#[vV]}"
+  if [[ "$STAMP_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.-]+)?$ ]]; then
+    set_plist_string "$STAGED_PLIST" B2OVersion "$STAMP_VERSION" || die "could not write B2OVersion into the staged Info.plist"
+  fi
   if [[ -n "$EXPIRES_AT" ]]; then
     set_plist_string "$STAGED_PLIST" B2OExpiresAt "$EXPIRES_AT" || die "could not write B2OExpiresAt into the staged Info.plist"
   else
@@ -428,5 +434,7 @@ echo "Done:"
 echo "  $DMG_PATH ($(du -h "$DMG_PATH" | awk '{print $1}'))"
 echo "  $DMG_PATH.sha256  $(awk '{print $1}' "$DMG_PATH.sha256")"
 if [[ -z "$SIGN_IDENTITY" ]]; then
-  echo "  (not Developer ID signed: other Macs will need right-click > Open the first time)"
+  echo "  (not Developer ID signed: on macOS Sequoia and later, the first launch on another Mac is blocked."
+  echo "   Click Done (not Move to Trash), then System Settings > Privacy & Security > Open Anyway,"
+  echo "   or run: xattr -dr com.apple.quarantine /Applications/Browser2ONVIF.app)"
 fi

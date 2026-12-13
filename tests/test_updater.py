@@ -234,6 +234,50 @@ updater.__file__ = os.path.join(fake_app, "updater.py")
 ok(updater.get_current_version() == "7.7.7", "auto-detects Contents/Info.plist when running inside an .app")
 updater.__file__ = real_file
 
+section("full pre-release version: Info.plist B2OVersion (macOS keeps CFBundleShortVersionString numeric)")
+with open(plist, "wb") as f:
+    plistlib.dump({"CFBundleShortVersionString": "2.0.0", "CFBundleVersion": "2.0.0", "B2OVersion": "2.0.0-alpha.4"}, f)
+ok(updater.get_current_version(plist) == "2.0.0-alpha.4", "B2OVersion 2.0.0-alpha.4 wins over numeric CFBundleShortVersionString 2.0.0")
+ok(updater.is_prerelease_version(updater.get_current_version(plist)), "the resolved B2OVersion counts as a pre-release build")
+with open(plist, "wb") as f:
+    plistlib.dump({"CFBundleShortVersionString": "2.0.0", "B2OVersion": "v2.0.0-alpha.4"}, f)
+ok(updater.get_current_version(plist) == "2.0.0-alpha.4", "a leading v in B2OVersion is dropped")
+for junk in ("", "banana", "2.x"):
+    with open(plist, "wb") as f:
+        plistlib.dump({"CFBundleShortVersionString": "2.0.1", "B2OVersion": junk}, f)
+    ok(updater.get_current_version(plist) == "2.0.1", f"unusable B2OVersion {junk!r} -> CFBundleShortVersionString")
+with open(os.path.join(TMP, "Fake.app", "Contents", "Info.plist"), "wb") as f:
+    plistlib.dump({"CFBundleShortVersionString": "2.0.0", "B2OVersion": "2.0.0-alpha.4"}, f)
+updater.__file__ = os.path.join(fake_app, "updater.py")
+ok(updater.get_current_version() == "2.0.0-alpha.4", "running inside an .app auto-detects B2OVersion")
+updater.__file__ = real_file
+bi_json = os.path.join(TMP, "build_info_ver.json")
+with open(bi_json, "w") as f:
+    json.dump({"version": "2.0.0-alpha.4", "channel": "alpha"}, f)
+ok(updater.get_current_version(build_info_json=bi_json) == "2.0.0-alpha.4", "build_info.json version (Windows / Docker) keeps the pre-release tag")
+with open(bi_json, "w") as f:
+    json.dump({"version": "v2.0.0-alpha.4"}, f)
+ok(updater.get_current_version(build_info_json=bi_json) == "2.0.0-alpha.4", "build_info.json: leading v dropped")
+real_lr, real_bip = updater.platform_compat.linux_runtime, updater.platform_compat.build_info_path
+old_env = os.environ.get("B2O_VERSION")
+try:
+    updater.platform_compat.linux_runtime = lambda: True
+    updater.platform_compat.build_info_path = lambda: None
+    os.environ["B2O_VERSION"] = "v2.0.0-alpha.4"
+    ok(updater.get_current_version() == "2.0.0-alpha.4", "Docker without build_info.json falls back to the B2O_VERSION env var")
+    updater.platform_compat.build_info_path = lambda: bi_json
+    os.environ["B2O_VERSION"] = "9.9.9"
+    ok(updater.get_current_version() == "2.0.0-alpha.4", "Docker: build_info.json version beats the B2O_VERSION env var")
+    updater.platform_compat.build_info_path = lambda: None
+    os.environ["B2O_VERSION"] = "nonsense"
+    ok(updater.get_current_version() == updater.APP_VERSION, "Docker: unusable B2O_VERSION -> APP_VERSION")
+finally:
+    updater.platform_compat.linux_runtime, updater.platform_compat.build_info_path = real_lr, real_bip
+    if old_env is None:
+        os.environ.pop("B2O_VERSION", None)
+    else:
+        os.environ["B2O_VERSION"] = old_env
+
 # ================================================================ URL safety
 section("HTTPS-only URL validation")
 v = updater.validate_https_url
@@ -322,6 +366,35 @@ updater.fetch_json = lambda url, allow_private=False: (seen.append(url), [])[1]
 updater.check_for_update("", "2.0.0-alpha.2"); updater.check_for_update("", "2.0.0")
 ok(seen == [updater.PRERELEASE_FEED_URL, updater.DEFAULT_FEED_URL], "default feed: pre-release builds read /releases, stable builds /releases/latest")
 updater.fetch_json = real_get2
+
+section("B2OVersion 2.0.0-alpha.4 build follows pre-releases end to end")
+alpha_plist = os.path.join(TMP, "Alpha4.plist")
+with open(alpha_plist, "wb") as f:
+    plistlib.dump({"CFBundleShortVersionString": "2.0.0", "CFBundleVersion": "2.0.0", "B2OVersion": "2.0.0-alpha.4"}, f)
+real_gcv = updater.get_current_version
+updater.get_current_version = lambda info_plist=None, build_info_json=None: real_gcv(alpha_plist)
+gh = "https://github.com/funnelcloudservices/browser2onvif/releases/tag/"
+def rel(v, pre=True):
+    return {"tag_name": "v" + v, "prerelease": pre, "draft": False, "body": v, "html_url": gh + "v" + v, "assets": []}
+feeds = {"list": []}
+seen = []
+updater.fetch_json = lambda url, allow_private=False: (seen.append(url), feeds["list"])[1]
+try:
+    feeds["list"] = [rel("2.0.0-alpha.3"), rel("2.0.0-alpha.5"), rel("2.0.0-alpha.4")]
+    r = updater.check_for_update("")
+    ok(r["current_version"] == "2.0.0-alpha.4", "check_for_update reports the full B2OVersion as current_version (not plain 2.0.0)")
+    ok(seen and seen[0] == updater.PRERELEASE_FEED_URL, "a B2OVersion pre-release build queries the full /releases list")
+    ok(r["status"] == "update_available" and r["latest_version"] == "2.0.0-alpha.5", "2.0.0-alpha.4 sees 2.0.0-alpha.5 as an update")
+    feeds["list"] = [rel("2.0.0-alpha.3"), rel("2.0.0-alpha.4")]
+    ok(updater.check_for_update("")["status"] == "up_to_date", "2.0.0-alpha.4 is up to date against 2.0.0-alpha.4")
+    feeds["list"] = [rel("2.0.0-alpha.4"), rel("2.0.0", pre=False)]
+    r = updater.check_for_update("")
+    ok(r["status"] == "update_available" and r["latest_version"] == "2.0.0", "2.0.0-alpha.4 sees the stable 2.0.0 as an update")
+    ok(updater.is_newer_version("2.0.0-alpha.5", "2.0.0-alpha.4") and updater.is_newer_version("2.0.0", "2.0.0-alpha.4")
+       and not updater.is_newer_version("2.0.0-alpha.4", "2.0.0-alpha.4") and not updater.is_newer_version("2.0.0-alpha.3", "2.0.0-alpha.4"), "alpha.4 ordering")
+finally:
+    updater.fetch_json = real_get2
+    updater.get_current_version = real_gcv
 r = check("/gh/ratelimit")
 ok(r["status"] == "error" and "limiting" in r["message"], "rate limit -> friendly message")
 section("private repo / nothing published (404)")

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Browser2ONVIF built-in update checker (stdlib only, UI-free).
 
-* Reads the running version from Info.plist (inside Browser2ONVIF.app) or falls back to APP_VERSION.
+* Reads the running version (Info.plist B2OVersion, build_info.json / B2O_VERSION, CFBundleShortVersionString)
+  or falls back to APP_VERSION.
 * Understands two HTTPS feeds: a custom updates.json and the GitHub Releases API (/releases/latest; pre-release builds read /releases).
 * Downloads the .dmg to a .part file, verifies its SHA-256 and only then renames it into place.
 * Every URL (feed, download, release page, redirect target) must be https://. Redirects to
@@ -67,32 +68,63 @@ class VerificationError(UpdateError):
 
 # ---------------------------------------------------------------- version handling
 
-def get_current_version(info_plist=None, build_info_json=None):
-    """CFBundleShortVersionString when running inside Browser2ONVIF.app, otherwise APP_VERSION.
+def _usable_version(value):
+    """'v2.0.0-alpha.4' -> '2.0.0-alpha.4'; '' when the value is not a version number."""
+    text = str(value or "").strip()
+    if text[:1] in ("v", "V"):
+        text = text[1:]
+    try:
+        parse_version(text)
+    except ValueError:
+        return ""
+    return text
 
-    Windows: the "version" key of build_info.json next to Browser2ONVIF.exe.
+
+def _read_plist_dict(path):
+    try:
+        with open(path, "rb") as handle:
+            data = plistlib.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # a missing or damaged plist must never stop the app
+        return {}
+
+
+def get_current_version(info_plist=None, build_info_json=None):
+    """The full running version, pre-release tag included (e.g. '2.0.0-alpha.4'). First usable of:
+
+    1. Info.plist B2OVersion (macOS .app). macOS needs CFBundleShortVersionString to stay numeric
+       ('2.0.0'), so build_app.sh stamps the full semver string into this custom key.
+    2. build_info.json "version" (Windows: next to Browser2ONVIF.exe; Docker: /app/build_info.json),
+       then the B2O_VERSION env var (Docker / headless Linux).
+    3. Info.plist CFBundleShortVersionString (older builds).
+    4. APP_VERSION.
     """
-    if not info_plist and not build_info_json and platform_compat.linux_runtime():
-        build_info_json = platform_compat.build_info_path()   # Docker: /app/build_info.json stamped at image build
-    if build_info_json or (not info_plist and platform_compat.is_windows()):
+    linux = platform_compat.linux_runtime()
+    windows = platform_compat.is_windows()
+    plist_path = info_plist
+    if not plist_path and not build_info_json and not linux and not windows:
+        plist_path = _bundle_info_plist()
+    plist_data = _read_plist_dict(plist_path) if plist_path else {}
+    found = _usable_version(plist_data.get("B2OVersion"))
+    if found:
+        return found
+    json_path = build_info_json
+    if not json_path and not info_plist:
+        if linux:
+            json_path = platform_compat.build_info_path()   # Docker: /app/build_info.json stamped at image build
+        elif windows:
+            import platform_win
+            json_path = platform_win.find_build_info()
+    if json_path:
         import platform_win
-        json_path = build_info_json or platform_win.find_build_info()
-        value = str(platform_win.read_build_info_json(json_path).get("version") or "").strip() if json_path else ""
-        try:
-            parse_version(value)
-            return value
-        except ValueError:
-            return APP_VERSION
-    path = info_plist or _bundle_info_plist()
-    if path:
-        try:
-            with open(path, "rb") as handle:
-                value = str(plistlib.load(handle).get("CFBundleShortVersionString") or "").strip()
-            parse_version(value)
-            return value
-        except Exception:  # a missing or damaged plist must never stop the app: use APP_VERSION
-            pass
-    return APP_VERSION
+        found = _usable_version(platform_win.read_build_info_json(json_path).get("version"))
+        if found:
+            return found
+    if linux and not info_plist and not build_info_json:
+        found = _usable_version(os.environ.get("B2O_VERSION"))
+        if found:
+            return found
+    return _usable_version(plist_data.get("CFBundleShortVersionString")) or APP_VERSION
 
 
 def _bundle_info_plist():

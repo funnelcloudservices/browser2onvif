@@ -302,6 +302,47 @@ class DiagnosticsHttpTests(unittest.TestCase):
             platform_compat.DOCKER_OVERRIDE, platform_compat.OVERRIDE = old
 
 
+class FullVersionTests(unittest.TestCase):
+    """A macOS build whose Info.plist has CFBundleShortVersionString 2.0.0 and B2OVersion 2.0.0-alpha.4."""
+
+    def setUp(self):
+        import plistlib, updater
+        self.updater = updater
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.plist = os.path.join(tmp.name, "Info.plist")
+        with open(self.plist, "wb") as handle:
+            plistlib.dump({"CFBundleShortVersionString": "2.0.0", "CFBundleVersion": "2.0.0", "B2OVersion": "2.0.0-alpha.4"}, handle)
+        real = updater.get_current_version
+        updater.get_current_version = lambda info_plist=None, build_info_json=None: real(info_plist or self.plist, build_info_json)
+        self.addCleanup(setattr, updater, "get_current_version", real)
+
+    def test_summary_report_and_issue_use_full_version(self):
+        ctl = DiagnosticsDataTests.ctl
+        self.assertEqual(diagnostics.summary(ctl)["app_version"], "2.0.0-alpha.4")
+        self.assertEqual(diagnostics.system_report(ctl)["app_version"], "2.0.0-alpha.4")
+        body = parse_qs(urlparse(diagnostics.summary(ctl)["github_issue_url"]).query)["body"][0]
+        self.assertIn("2.0.0-alpha.4", body)
+        data, _ = diagnostics.build_diagnostics_zip(ctl)
+        report = json.loads(zipfile.ZipFile(io.BytesIO(data)).read("system.json"))
+        self.assertEqual(report["app_version"], "2.0.0-alpha.4")
+
+    def test_api_diagnostics_and_update_status_show_full_version(self):
+        http = DiagnosticsHttpTests("test_api_diagnostics")
+        port = http.serve()
+        try:
+            status, body, _ = http.get(port, "/api/diagnostics")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["app_version"], "2.0.0-alpha.4")
+        finally:
+            http.doCleanups()
+        # Settings -> Software Updates reads Controller.update_status()["current_version"]
+        import types
+        stand_in = types.SimpleNamespace(update_state_lock=threading.Lock(), update_result=None, update_download={}, config={},
+                                         _update_view=lambda result: result)
+        self.assertEqual(ui_server.Controller.update_status(stand_in)["current_version"], "2.0.0-alpha.4")
+
+
 class UiAndPackagingTests(unittest.TestCase):
     def read(self, *parts):
         with open(os.path.join(ROOT, *parts), encoding="utf-8") as handle:

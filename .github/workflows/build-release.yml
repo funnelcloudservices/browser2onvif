@@ -85,6 +85,7 @@ jobs:
       - name: Build .dmg
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          B2O_VERSION: ${{ steps.ver.outputs.version }}   # full semver -> Info.plist B2OVersion
         run: |
           set -euo pipefail
           args=(--channel "$CHANNEL" --version "$VERSION" --no-finder-layout)
@@ -246,7 +247,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             B2O_CHANNEL=${{ env.CHANNEL }}
-            B2O_VERSION=${{ github.ref_name }}
+            B2O_VERSION=${{ steps.ver.outputs.version }}
             B2O_EXPIRES_DAYS=${{ env.EXPIRES_DAYS }}
           cache-from: |
             type=gha,scope=b2o-amd64

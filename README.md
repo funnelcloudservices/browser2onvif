@@ -110,6 +110,21 @@ Browser2ONVIF cameras are discovered and adopted by Protect like real ONVIF came
 - Xcode Command Line Tools (`clang`) to build from source
 - `vendor/ffmpeg` (self-contained, LGPL-only; build it with `./scripts/build_ffmpeg_lgpl.sh`; excluded from git)
 
+### First launch on macOS Sequoia and later
+
+The Early Alpha `.dmg` is not notarized by Apple yet, and macOS Sequoia (15) and later no longer offer right-click → Open to bypass Gatekeeper. After dragging Browser2ONVIF to Applications:
+
+1. Open Browser2ONVIF once. When macOS says it can't verify the app, click **Done** (not **Move to Trash**).
+2. Go to **System Settings → Privacy & Security**, scroll down to the Security section and click **Open Anyway** next to Browser2ONVIF, then confirm with your password or Touch ID.
+
+Or clear the download quarantine flag from Terminal:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Browser2ONVIF.app
+```
+
+You only need to do this once; in-app updates keep working afterwards.
+
 ## Building from Source
 
 1. Build the bundled ffmpeg once (about 2 minutes; downloads the pinned FFmpeg source and checks its SHA-256). It is a minimal **LGPL** build with VideoToolbox and no Homebrew dependencies:
@@ -135,7 +150,7 @@ Use `./build_app.sh --no-install` to build `Browser2ONVIF.app` in the project di
 ./build_dmg.sh
 ```
 
-This builds a fresh app (`build_app.sh --no-install`) and writes `dist/Browser2ONVIF-<version>-macOS.dmg` and a matching `.dmg.sha256` checksum. The version comes from the app's `CFBundleShortVersionString`. The `dist/` folder and `*.dmg` files are git-ignored.
+This builds a fresh app (`build_app.sh --no-install`) and writes `dist/Browser2ONVIF-<version>-macOS.dmg` and a matching `.dmg.sha256` checksum. The version comes from `--version` (forwarded to `build_app.sh`), otherwise the app's `B2OVersion` (full semver such as `2.0.0-alpha.4`) or `CFBundleShortVersionString`. macOS requires `CFBundleShortVersionString` / `CFBundleVersion` to be numeric (`2.0.0`), so `build_app.sh --version 2.0.0-alpha.4` (or `B2O_VERSION=2.0.0-alpha.4`) stamps the numeric part there and the full version into the custom `B2OVersion` key, which the updater reads first. The `dist/` folder and `*.dmg` files are git-ignored.
 
 | Option | Purpose |
 | --- | --- |

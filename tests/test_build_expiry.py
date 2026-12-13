@@ -552,8 +552,67 @@ for extra, channel, days in APP_CASES:
     ok(st["expired"] is (days is not None) and st["channel"] == channel, f"{label}: the engine reads the built plist back (expired a day later: {st['expired']})")
     ok(os.path.isfile(os.path.join(app, "Contents", "Resources", "build_expiry.py")), f"{label}: build_expiry.py is bundled")
     ok(info.get("CFBundleShortVersionString") == "2.0.0" and info.get("CFBundleIdentifier") == "com.browser2onvif.app", f"{label}: other Info.plist keys intact")
+    ok(info.get("B2OVersion") == "2.0.0" and info.get("CFBundleVersion") == "2.0.0", f"{label}: default B2OVersion is 2.0.0")
     if not extra:
         ok("never expires" in result.stdout, "default build announces that it never expires")
+
+section("build_app.sh version-stamp block: numeric CFBundleShortVersionString + full B2OVersion")
+
+
+def version_stamp(full="", default="2.0.0"):
+    text = open(BUILD_APP).read()
+    block = text.split("# BEGIN version-stamp", 1)[1].split("# END version-stamp", 1)[0].split("\n", 1)[1]
+    pre = 'die() { echo "$*" >&2; exit 1; }\nVERSION="%s"\nFULL_VERSION="%s"\n' % (default, full)
+    out = run(["bash", "-c", pre + block + '\necho "$NUMERIC_VERSION|$FULL_VERSION"\n'])
+    return out.returncode, out.stdout.strip(), out.stderr.strip()
+
+
+for full, want in (("", "2.0.0|2.0.0"), ("2.0.0-alpha.4", "2.0.0|2.0.0-alpha.4"), ("v2.0.0-alpha.4", "2.0.0|2.0.0-alpha.4"),
+                   ("V2.1.0-beta.1", "2.1.0|2.1.0-beta.1"), ("2.1", "2.1.0|2.1"), ("3", "3.0.0|3"), ("2.0.0-rc.1+build.7", "2.0.0|2.0.0-rc.1+build.7")):
+    rc, out, err = version_stamp(full)
+    ok(rc == 0 and out == want, f"version-stamp {full or '(default)'!r} -> {want} ({out or err})")
+for bad in ("banana", "2.x.0", "1.2.3.4", "2.0.0-", "2.0.0;rm -rf /", "<x>"):
+    rc, out, err = version_stamp(bad)
+    ok(rc != 0 and "not a version number" in err, f"version-stamp rejects {bad!r}")
+
+for how, extra, env_extra in (("--version 2.0.0-alpha.4", ["--version", "2.0.0-alpha.4"], {}),
+                              ("--version=v2.0.0-alpha.4", ["--version=v2.0.0-alpha.4"], {}),
+                              ("B2O_VERSION=2.0.0-alpha.4", [], {"B2O_VERSION": "2.0.0-alpha.4"})):
+    base = tempfile.mkdtemp(prefix="b2o-ver-", dir=TMP)
+    bin_dir = make_shims(base)
+    root = make_build_root(base)
+    env = fresh_env(base, bin_dir)
+    env["SOURCE_DATE_EPOCH"] = EPOCH_S
+    env.update(env_extra)
+    result = run([os.path.join(root, "build_app.sh"), "--no-install", "--channel", "alpha"] + extra, env=env)
+    if result.returncode != 0:
+        print(result.stdout, result.stderr)
+    ok(result.returncode == 0, f"build_app.sh {how}: builds")
+    built = os.path.join(root, "Browser2ONVIF.app", "Contents", "Info.plist")
+    info = read_info(os.path.join(root, "Browser2ONVIF.app")) if result.returncode == 0 else {}
+    ok(info.get("B2OVersion") == "2.0.0-alpha.4", f"build_app.sh {how}: Info.plist B2OVersion = 2.0.0-alpha.4")
+    ok(info.get("CFBundleShortVersionString") == "2.0.0" and info.get("CFBundleVersion") == "2.0.0", f"build_app.sh {how}: CFBundleShortVersionString / CFBundleVersion stay numeric 2.0.0")
+    ok(updater.get_current_version(built) == "2.0.0-alpha.4" and updater.is_prerelease_version(updater.get_current_version(built)),
+       f"build_app.sh {how}: the updater reads 2.0.0-alpha.4 back from the built app (pre-release)")
+base = tempfile.mkdtemp(prefix="b2o-ver-", dir=TMP)
+bin_dir = make_shims(base)
+root = make_build_root(base)
+env = fresh_env(base, bin_dir)
+result = run([os.path.join(root, "build_app.sh"), "--no-install", "--version", "2.0.0;touch pwned"], env=env)
+ok(result.returncode != 0 and "not a version number" in result.stderr and not os.path.exists(os.path.join(root, "Browser2ONVIF.app")),
+   "build_app.sh rejects a bad --version before building anything")
+
+section("full semver on Windows / Docker / CI (static checks)")
+win = open(os.path.join(ROOT, "windows", "build_win.ps1"), encoding="utf-8").read()
+ok("$info = [ordered]@{ version = $Version;" in win and '$numeric = ($Version -split \'-\')[0]' in win and '"/DAppNumericVersion=$numeric"' in win,
+   "build_win.ps1: full semver in build_info.json, numeric-only PE / installer file version")
+dockerfile = open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8").read()
+ok('version = version[1:] if version[:1] in ("v", "V") else version' in dockerfile and 'info["version"] = version' in dockerfile,
+   "Dockerfile: B2O_VERSION (leading v dropped) is stamped into /app/build_info.json")
+wf = open(os.path.join(ROOT, ".github", "workflows", "build-release.yml"), encoding="utf-8").read()
+ok("B2O_VERSION=${{ github.ref_name }}" not in wf and wf.count("B2O_VERSION=${{ steps.ver.outputs.version }}") == 3,
+   "workflow: every Docker build gets the v-stripped full version")
+ok("B2O_VERSION: ${{ steps.ver.outputs.version }}" in wf, "workflow: the macOS build passes B2O_VERSION (Info.plist B2OVersion)")
 
 # ---- build_dmg.sh
 section("build_dmg.sh: forwarding, stamping the staged copy, file names")
@@ -673,6 +732,16 @@ ok(args == ["--no-install"] and os.path.isfile(os.path.join(out, "Browser2ONVIF-
 result, base, root, out, app, env = dmg_run(["--channel", "alpha"], use_app=False, stub_build=True)
 args = open(os.path.join(root, "build_app.args")).read().split()
 ok(args == ["--no-install", "--channel", "alpha"], f"--channel alpha forwarded without an --expires-days (build_app.sh applies the 30-day default) ({args})")
+result, base, root, out, app, env = dmg_run(["--channel", "alpha", "--version", "2.0.0-alpha.4"], use_app=False, stub_build=True)
+args = open(os.path.join(root, "build_app.args")).read().split()
+ok(args == ["--no-install", "--channel", "alpha", "--version", "2.0.0-alpha.4"], f"build_dmg.sh --version forwards the full semver to build_app.sh (B2OVersion) ({args})")
+ok(os.path.isfile(os.path.join(out, "Browser2ONVIF-2.0.0-alpha.4-alpha-macOS.dmg")), "CI-style alpha.4 build keeps its file name")
+result, base, root, out, app, env = dmg_run(["--channel", "alpha", "--version", "2.0.0-alpha.4"])
+info = staged_info(base)
+ok(result.returncode == 0 and info.get("B2OVersion") == "2.0.0-alpha.4" and info.get("CFBundleShortVersionString") == "2.0.0",
+   "--app + --channel alpha + --version: the staged copy gets B2OVersion, CFBundleShortVersionString stays numeric")
+result, base, root, out, app, env = dmg_run([], app_extra={"B2OVersion": "2.0.0-alpha.4", "B2OBuildChannel": "alpha"})
+ok(result.returncode == 0 and os.path.isfile(os.path.join(out, "Browser2ONVIF-2.0.0-alpha.4-alpha-macOS.dmg")), "without --version the .dmg name uses B2OVersion")
 
 # the end-to-end: real build_app.sh -> real build_dmg.sh, default release
 base = tempfile.mkdtemp(prefix="b2o-e2e-", dir=TMP)

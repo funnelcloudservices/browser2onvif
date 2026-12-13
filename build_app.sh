@@ -7,13 +7,15 @@
 #   ./build_app.sh --channel beta            test build that expires in 60 days
 #   ./build_app.sh --channel alpha           test build that expires in 30 days
 #   ./build_app.sh --channel beta --expires-days 14   custom lifetime (0 = never expires)
+#   ./build_app.sh --version 2.0.0-alpha.4   full version (B2OVersion); CFBundleShortVersionString stays 2.0.0
 # The default channel is "release", which never expires (so your own copy keeps running).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 STAGE="$ROOT/Browser2ONVIF.app"
 BUNDLE_ID="com.browser2onvif.app"
-VERSION="2.0.0"
+VERSION="2.0.0"            # default when neither --version nor B2O_VERSION is given
+FULL_VERSION="${B2O_VERSION:-}"
 INSTALL=1
 CHANNEL="release"
 EXPIRES_DAYS=""
@@ -31,6 +33,9 @@ Usage: ./build_app.sh [options]
   --expires-days <N>         Days until the build expires (default: 60 for beta, 30 for alpha,
                              none for release). 0 means never expires. On its own (release channel)
                              it makes a release-channel build that expires after N days.
+  --version <ver>            Full version, e.g. 2.0.0-alpha.4 (a leading v is dropped). Stamped into
+                             Info.plist as B2OVersion; CFBundleShortVersionString / CFBundleVersion get
+                             the numeric part (2.0.0) because macOS requires it. Env: B2O_VERSION.
   -h, --help                 Show this help and exit.
 
 Env: DEST=/path/Browser2ONVIF.app overrides the install location.
@@ -47,6 +52,8 @@ while [[ $# -gt 0 ]]; do
     --channel=*) CHANNEL="${1#*=}"; shift ;;
     --expires-days) need_value "$@"; EXPIRES_DAYS="$2"; shift 2 ;;
     --expires-days=*) EXPIRES_DAYS="${1#*=}"; [[ -n "$EXPIRES_DAYS" ]] || die "--expires-days needs a value (see --help)"; shift ;;
+    --version) need_value "$@"; FULL_VERSION="$2"; shift 2 ;;
+    --version=*) FULL_VERSION="${1#*=}"; [[ -n "$FULL_VERSION" ]] || die "--version needs a value (see --help)"; shift ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
 done
@@ -69,6 +76,15 @@ BUILD_DATE="$(iso_utc "$BUILD_EPOCH")"
 EXPIRES_AT=""
 if (( EXPIRES_DAYS > 0 )); then EXPIRES_AT="$(iso_utc $(( BUILD_EPOCH + EXPIRES_DAYS * 86400 )))"; fi
 # END build-channel
+
+# BEGIN version-stamp (tests/test_build_expiry.py runs this block)
+# macOS requires a numeric CFBundleShortVersionString, so the full semver (pre-release tag included)
+# goes into the custom B2OVersion key, which updater.py reads first.
+FULL_VERSION="${FULL_VERSION:-$VERSION}"
+FULL_VERSION="${FULL_VERSION#[vV]}"
+[[ "$FULL_VERSION" =~ ^([0-9]+)(\.([0-9]+))?(\.([0-9]+))?(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] || die "--version is not a version number like 2.0.0 or 2.0.0-alpha.4 (got: $FULL_VERSION)"
+NUMERIC_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[3]:-0}.${BASH_REMATCH[5]:-0}"
+# END version-stamp
 
 # The Python files that ship inside the app (explicit on purpose: nothing else is copied in).
 PY_FILES=(app_core.py browser2onvif.py camera.py cdp.py discovery.py netutil.py onvif_server.py rtsp_server.py ui_server.py unifi.py nvr_integrations.py onvif_credentials.py updater.py build_expiry.py platform_compat.py platform_win.py diagnostics.py)
@@ -94,6 +110,7 @@ if [[ -n "$EXPIRES_AT" ]]; then
 else
   echo "==> Build channel: $CHANNEL (never expires)"
 fi
+echo "==> Version: $FULL_VERSION (CFBundleShortVersionString $NUMERIC_VERSION)"
 
 echo "==> Checking Python sources"
 PY="/opt/homebrew/opt/python@3.13/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python"
@@ -196,9 +213,11 @@ cat > "$STAGE/Contents/Info.plist" << EOF
   <key>CFBundleIdentifier</key>
   <string>$BUNDLE_ID</string>
   <key>CFBundleVersion</key>
-  <string>$VERSION</string>
+  <string>$NUMERIC_VERSION</string>
   <key>CFBundleShortVersionString</key>
-  <string>$VERSION</string>
+  <string>$NUMERIC_VERSION</string>
+  <key>B2OVersion</key>
+  <string>$FULL_VERSION</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleExecutable</key>
