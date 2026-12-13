@@ -20,7 +20,7 @@ Whether it's a live weather radar, flight tracker, status dashboard, or a native
   </a>
 </p>
 <p align="center">
-  <a href="https://funnelcloudservices.github.io/browser2onvif-site/"><strong>Project Website</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://browser2onvif.com/"><strong>Project Website</strong></a> &nbsp;&middot;&nbsp;
   <a href="https://github.com/funnelcloudservices/browser2onvif/releases/latest">All Releases &amp; SHA-256 Checksums</a>
 </p>
 

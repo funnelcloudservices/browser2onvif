@@ -8,7 +8,7 @@
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
   <Support>https://github.com/funnelcloudservices/browser2onvif/issues</Support>
-  <Project>https://funnelcloudservices.github.io/browser2onvif-site/</Project>
+  <Project>https://browser2onvif.com/</Project>
   <Overview>Browser2ONVIF (Early Alpha) turns webpages (weather radar, flight tracker, dashboards) into virtual ONVIF/RTSP cameras that UniFi Protect, Frigate, Blue Iris and Home Assistant can use. Headless Chromium renders each page, FFmpeg encodes H.264. Webpage capture only (no desktop window capture in Docker).&#13;
 &#13;
 UNIFI PROTECT: Protect wants one IP address per camera. Change Network Type to "Custom: br0", assign a static LAN IP, and run one container per Protect camera. Leave B2O_ADVERTISE_IP blank on br0.&#13;
@@ -19,7 +19,7 @@ The web UI needs an access token. Leave B2O_UI_TOKEN blank and one is generated 
   <Category>Security: Network:Other MediaApp:Video</Category>
   <WebUI>http://[IP]:[PORT:8090]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/unraid/browser2onvif.xml</TemplateURL>
-  <Icon>https://funnelcloudservices.github.io/browser2onvif-site/assets/icon-256.png</Icon>
+  <Icon>https://browser2onvif.com/assets/icon-256.png</Icon>
   <ExtraParams>--user 99:100 --shm-size=512m</ExtraParams>
   <PostArgs/>
   <CPUset/>
