@@ -516,6 +516,8 @@ class Controller:
             runtime = self.runtimes.get(camera_id)
             live = bool(runtime and runtime.state in ACTIVE)
             updated = self.clean_spec(body, camera_id)
+            if spec.get("assigned_ip"):
+                updated["assigned_ip"] = spec["assigned_ip"]   # keep the pinned address across edits
             if live and not self.stream_only_change(spec, updated):
                 raise RuntimeError("Stop this camera before changing its source, name or network settings. "
                                    "Resolution, frame rate, fit and overlays can be changed while it runs.")
@@ -648,22 +650,13 @@ class Controller:
                     self.log(platform_compat.DOCKER_IP_HINT)
                 wanted = []
             if wanted and primary:
-                addresses = netutil.reusable_addresses(iface, primary, len(wanted))
-                need = len(wanted) - len(addresses)
-                if need:
-                    fresh = netutil.candidate_addresses(primary, need)
-                    fresh = [ip for ip in fresh if ip not in addresses]
-                    if fresh:
-                        self.log(f"Adding dedicated addresses: {', '.join(fresh)}")
-                        ok, message = netutil.add_aliases(iface, fresh, netutil.subnet_mask(iface))
-                        added = [ip for ip in fresh if netutil.address_is_local(ip)]
-                        addresses.extend(added)
-                        if not ok and not added:
-                            self.log(f"Dedicated addresses were not added ({message}).")
-                if len(addresses) < len(wanted):
+                with self.lock:
+                    reserved = self.reserved_addresses({spec["id"] for spec in wanted})
+                assignments = netutil.allocate_dedicated(iface, primary, wanted, reserved, self.log)
+                if len(assignments) < len(wanted):
                     self.log(f"Not enough reachable addresses. The rest share this {platform_compat.host_label()}'s address.")
-                for spec, ip in zip(wanted, addresses):
-                    assignments[spec["id"]] = ip
+                with self.lock:
+                    self.pin_addresses(assignments)
             with self.lock:
                 order = {item["id"]: index for index, item in enumerate(self.cameras())}
                 for spec in pending:
@@ -676,6 +669,28 @@ class Controller:
                     runtime.cdp_port = 9300 + index
                     self.runtimes[spec["id"]] = runtime
                     runtime.start(self.discovery, ip, owns, iface)
+
+    def reserved_addresses(self, starting_ids):
+        """Addresses a starting camera must not take: other cameras' pinned IPs and addresses running cameras own."""
+        reserved = {spec.get("assigned_ip") for spec in self.cameras()
+                    if spec.get("id") not in starting_ids and spec.get("assigned_ip")}
+        for camera_id, runtime in self.runtimes.items():
+            if camera_id not in starting_ids and runtime.owns_alias and runtime.state in ACTIVE and runtime.advertised_ip:
+                reserved.add(runtime.advertised_ip)
+        return reserved
+
+    def pin_addresses(self, assignments):
+        """Save each dedicated camera's address as assigned_ip in cameras.json so it never drifts across restarts.
+        Only a successfully assigned address overwrites a pin; a failed start leaves the old pin alone."""
+        changed = False
+        for item in self.config.get("cameras", []):
+            ip = assignments.get(item.get("id"))
+            if ip and item.get("assigned_ip") != ip:
+                item["assigned_ip"] = ip
+                changed = True
+        if changed:
+            self.save()
+        return changed
 
     def stop_many(self, specs):
         aliases = {}
@@ -695,7 +710,8 @@ class Controller:
             if ok:
                 self.log(f"Removed dedicated addresses: {', '.join(addresses)}")
             else:
-                self.log(f"Could not remove dedicated addresses ({message}).")
+                self.log(f"Could not remove dedicated addresses {', '.join(addresses)} ({message}). "
+                         "They stay pinned in cameras.json and are reused on the next start.")
         for name in stopped:
             self.log(f"{name} stopped.")
 

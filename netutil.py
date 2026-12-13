@@ -303,6 +303,65 @@ def reusable_addresses(iface, primary_ip, count, start_host=200, end_host=230):
     return found
 
 
+def pinned_ip_valid(ip, primary_ip, start_host=200, end_host=230):
+    """True when a camera's pinned address (assigned_ip in cameras.json) still fits this LAN:
+    same /24 as the primary address, inside the camera range, and not the primary address itself."""
+    if not _is_ipv4(ip) or not _is_ipv4(primary_ip) or ip == primary_ip:
+        return False
+    parts, primary = ip.split("."), primary_ip.split(".")
+    return parts[:3] == primary[:3] and start_host <= int(parts[3]) <= end_host
+
+
+def allocate_dedicated(iface, primary_ip, specs, reserved=(), log=print, start_host=200, end_host=230):
+    """Give each camera spec its own address, keyed by camera id (never by position).
+
+    A camera keeps its pinned assigned_ip when it is still valid for this subnet, not reserved by
+    another camera, and either already on this machine or free on the LAN. Only cameras with no pin,
+    a pin from another subnet, or a real conflict get a fresh address. reserved: addresses that must
+    never be handed out (other cameras' pins, addresses owned by running cameras).
+    Returns {camera_id: ip} for cameras that ended up with a working local address."""
+    local = reusable_addresses(iface, primary_ip, end_host - start_host + 1)
+    taken = set(ip for ip in reserved if ip)
+    chosen, fresh = {}, []
+    for spec in specs:
+        pin = spec.get("assigned_ip") or ""
+        name = spec.get("name", spec["id"])
+        if pin and pinned_ip_valid(pin, primary_ip, start_host, end_host) and pin not in taken:
+            if pin in local or not ip_in_use(pin):
+                chosen[spec["id"]] = pin
+                taken.add(pin)
+                continue
+            log(f"{name}: pinned address {pin} is in use by another device on the LAN; picking a new one.")
+        elif pin and pin in taken:
+            log(f"{name}: pinned address {pin} is already used by another camera; picking a new one.")
+        elif pin:
+            log(f"{name}: pinned address {pin} is not on this network ({primary_ip}); picking a new one.")
+        fresh.append(spec)
+    spare = [ip for ip in local if ip not in taken]
+    candidates = None
+    for spec in fresh:
+        if spare:
+            ip = spare.pop(0)
+        else:
+            if candidates is None:
+                candidates = [ip for ip in candidate_addresses(primary_ip, len(fresh) + len(taken) + 4)
+                              if ip not in taken and ip not in local]
+            if not candidates:
+                break
+            ip = candidates.pop(0)
+        chosen[spec["id"]] = ip
+        taken.add(ip)
+    queued = [ip for ip in chosen.values() if ip not in local]
+    if queued:
+        log(f"Adding dedicated addresses: {', '.join(queued)}")
+        ok, message = add_aliases(iface, queued, subnet_mask(iface))
+        added = [ip for ip in queued if address_is_local(ip)]
+        if not ok and not added:
+            log(f"Dedicated addresses were not added ({message}).")
+        chosen = {cid: ip for cid, ip in chosen.items() if ip in local or ip in added}
+    return chosen
+
+
 def add_aliases(iface, addresses, netmask):
     """Add addresses with one administrator prompt. Returns (ok, message).
 

@@ -239,23 +239,23 @@ class App:
         assignments = {}
         wanted = [spec for spec in pending if spec.get("dedicated_ip", True)]
         if wanted and primary:
-            addresses = netutil.reusable_addresses(iface, primary, len(wanted))
-            need = len(wanted) - len(addresses)
-            if need:
-                fresh = netutil.candidate_addresses(primary, need)
-                fresh = [ip for ip in fresh if ip not in addresses]
-                if fresh:
-                    self.log(f"Adding dedicated addresses: {', '.join(fresh)}")
-                    self.root.update_idletasks()
-                    ok, message = netutil.add_aliases(iface, fresh, netutil.subnet_mask(iface))
-                    added = [ip for ip in fresh if netutil.address_is_local(ip)]
-                    addresses.extend(added)
-                    if not ok and not added:
-                        self.log(f"Dedicated addresses were not added ({message}).")
-            if len(addresses) < len(wanted):
+            ids = {spec["id"] for spec in wanted}
+            reserved = {spec.get("assigned_ip") for spec in self.config.get("cameras", [])
+                        if spec.get("id") not in ids and spec.get("assigned_ip")}
+            reserved |= {rt.advertised_ip for cid, rt in self.runtimes.items()
+                         if cid not in ids and rt.owns_alias and rt.state in ("starting", "running") and rt.advertised_ip}
+            self.root.update_idletasks()
+            assignments = netutil.allocate_dedicated(iface, primary, wanted, reserved, self.log)
+            if len(assignments) < len(wanted):
                 self.log("Not enough reachable addresses. The rest share this Mac's address.")
-            for spec, ip in zip(wanted, addresses):
-                assignments[spec["id"]] = ip
+            changed = False
+            for item in self.config.get("cameras", []):
+                ip = assignments.get(item.get("id"))
+                if ip and item.get("assigned_ip") != ip:
+                    item["assigned_ip"] = ip
+                    changed = True
+            if changed:
+                _save_config(self.config)
         order = {item["id"]: index for index, item in enumerate(self.config.get("cameras", []))}
         for spec in pending:
             ip = assignments.get(spec["id"], primary)

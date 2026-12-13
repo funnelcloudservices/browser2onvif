@@ -360,10 +360,18 @@ def _date_time():
     </tds:GetSystemDateAndTimeResponse>"""
 
 
+MODEL_NAMES = {"webpage": "Webpage Camera", "window": "App Window Camera", "display": "Display Camera"}
+
+
+def model_name(camera):
+    """ONVIF Model per source type, so NVRs tell webpage, app window and display cameras apart."""
+    return MODEL_NAMES.get(getattr(camera, "source_type", "webpage"), "Webpage Camera")
+
+
 def _device_info(camera):
     return f"""<tds:GetDeviceInformationResponse>
       <tds:Manufacturer>Browser2ONVIF</tds:Manufacturer>
-      <tds:Model>Webpage Camera</tds:Model>
+      <tds:Model>{model_name(camera)}</tds:Model>
       <tds:FirmwareVersion>1.0</tds:FirmwareVersion>
       <tds:SerialNumber>{camera.serial}</tds:SerialNumber>
       <tds:HardwareId>{camera.mac}</tds:HardwareId>
