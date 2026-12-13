@@ -19,6 +19,7 @@ import time
 import urllib.parse
 import zlib
 
+import camera_windows
 import cdp
 import netutil
 import onvif_server
@@ -812,14 +813,26 @@ class CameraRuntime:
                 return
             self._window_id = window_id
             self._window_delta = (dx, dy)
+            # Put the window back where the user left it (per camera ID, clamped to the screens connected now);
+            # a camera that was never moved or resized starts at width x height as before.
+            restored = None
+            self._window_memory = camera_windows.CameraWindowMemory(_support_dir(), self.spec.get("id"), log=self.log)
+            try:
+                restored = self._window_memory.restore_bounds(dx, dy, (MIN_WIDTH, MIN_HEIGHT))
+            except Exception:
+                restored = None
             self._cdp_call("Browser.setWindowBounds", {
                 "windowId": window_id,
-                "bounds": {"windowState": "normal", "width": self.width + dx, "height": self.height + dy}})
+                "bounds": restored or {"windowState": "normal", "width": self.width + dx, "height": self.height + dy}})
             self._stop.wait(0.3)
             reply = self._cdp_call("Browser.getWindowForTarget") or {}
             bounds = (reply.get("result") or {}).get("bounds") or {}
             if bounds.get("width") and bounds.get("height"):
                 self._window_seen = (int(bounds["width"]), int(bounds["height"]))
+                if restored:   # the page is laid out at the restored window's size, not the stream size
+                    self._viewport = (max(MIN_WIDTH, min(8192, even_dimension(self._window_seen[0] - dx))),
+                                      max(MIN_HEIGHT, min(8192, even_dimension(self._window_seen[1] - dy))))
+                    self.log(f"{self.name}: restored the window position and size ({self._window_seen[0]}x{self._window_seen[1]}).")
         except Exception as error:  # e.g. an older Chrome without the Browser domain: keep the fixed viewport
             self._follows_window = False
             self.log(f"{self.name}: window resizing will not be followed ({error}).")
@@ -843,6 +856,9 @@ class CameraRuntime:
         no grey strip appears, and let ffmpeg fit that picture into the fixed stream size. A new size is only
         adopted once two polls agree, so a drag in progress does not thrash the page layout."""
         bounds = ((message or {}).get("result") or {}).get("bounds") or {}
+        memory = getattr(self, "_window_memory", None)
+        if memory is not None:
+            memory.observe(bounds)   # remember where the user put the window (saved once it holds still)
         try:
             size = (int(bounds["width"]), int(bounds["height"]))
         except (KeyError, TypeError, ValueError):
@@ -1327,6 +1343,9 @@ class CameraRuntime:
                 self.log(f"{self.name} encoder: more messages suppressed for a minute.")
 
     def _shutdown_processes(self):
+        memory = getattr(self, "_window_memory", None)
+        if memory is not None:
+            memory.flush()   # save a window position that has not settled yet, before Chrome goes away
         self._shutdown_capture()
         # stop() and the capture thread's own cleanup can both get here; take each server once.
         with _SHUTDOWN_LOCK:

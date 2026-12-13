@@ -17,7 +17,13 @@ DEFAULT_SIZE = (1120, 740)
 MIN_VISIBLE = (100, 80)
 MAX_BYTES = 8192
 
+CAMERA_FILE_MAX_BYTES = 262144   # camera_windows.json holds one small section per camera
+
 _lock = threading.Lock()
+
+
+def _limit(file_name):
+    return MAX_BYTES if file_name == FILE_NAME else CAMERA_FILE_MAX_BYTES
 
 
 def _num(value):
@@ -88,9 +94,9 @@ def clamp_rect(rect, monitors, min_size=MIN_SIZE, default_size=DEFAULT_SIZE):
     return {"x": x, "y": y, "width": width, "height": height}
 
 
-def _read_all(path):
+def _read_all(path, max_bytes=MAX_BYTES):
     try:
-        if os.path.getsize(path) > MAX_BYTES:
+        if os.path.getsize(path) > max_bytes:
             return {}
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -99,9 +105,9 @@ def _read_all(path):
     return data if isinstance(data, dict) and data.get("version") == 1 else {}
 
 
-def load(directory, key="main"):
+def load(directory, key="main", file_name=FILE_NAME):
     """{"x","y","width","height","maximized"} or {} when missing, corrupt or invalid. Never raises."""
-    section = _read_all(os.path.join(directory, FILE_NAME)).get(key)
+    section = _read_all(os.path.join(directory, file_name), _limit(file_name)).get(key)
     rect = coerce_rect(section)
     if rect is None:
         return {}
@@ -109,15 +115,15 @@ def load(directory, key="main"):
     return rect
 
 
-def save(directory, rect, maximized=False, key="main"):
+def save(directory, rect, maximized=False, key="main", file_name=FILE_NAME):
     """Read-modify-write one section, keeping the others; atomic private write. When maximized, pass the last NORMAL rect."""
     clean = coerce_rect(rect)
     if clean is None:
         raise ValueError("Invalid window rectangle.")
     clean["maximized"] = bool(maximized)
     with _lock:
-        path = os.path.join(directory, FILE_NAME)
-        data = _read_all(path) or {"version": 1}
+        path = os.path.join(directory, file_name)
+        data = _read_all(path, _limit(file_name)) or {"version": 1}
         data[key] = clean
         os.makedirs(directory, mode=0o700, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=".window_state-", suffix=".tmp")   # created 0600
