@@ -34,12 +34,14 @@ os.makedirs(os.path.dirname(app_core.config_path()), exist_ok=True)
 json.dump({"cameras": [dict(LEGACY)], "start_on_open": False, "open_at_login": False}, open(app_core.config_path(), "w"))
 
 import camera, discovery, netutil, ui_server  # noqa: E402
+camera.PERMISSION_POLL_SECONDS = 0.3   # an offline camera re-checks Screen Recording this often
 assert camera.__file__.startswith(ROOT + "/camera.py") or camera.__file__ == os.path.join(ROOT, "camera.py"), camera.__file__
 
+FAKE_DISCOVERIES = []
 class FakeDiscovery:
-    def __init__(self, log): self.cams = []
+    def __init__(self, log): self.cams = []; FAKE_DISCOVERIES.append(self)
     def start(self, ip): return None
-    def add(self, cam): self.cams.append(cam)
+    def add(self, cam): self.cams.append(cam); self.all_seen = getattr(self, 'all_seen', []) + [cam]
     def remove(self, cam): self.cams = [c for c in self.cams if c is not cam]
     def stop(self): pass
 discovery.Discovery = FakeDiscovery
@@ -203,7 +205,32 @@ set_permission(False)
 s, b, _ = req("PUT", f"/api/cameras/{win['id']}", {"source_type": "window", "name": "Safari", "window_id": 4242, "app_name": "Safari", "bundle_id": "com.apple.Safari"})
 req("POST", f"/api/cameras/{win['id']}/start")
 ok(wait_for(lambda: cam_state(win["id"])["state"] == "error", 10) and "Screen Recording permission" in cam_state(win["id"])["detail"], "no permission -> clear Screen Recording error")
+import socket
+def port_open(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close(); return True
+    except OSError:
+        return False
+def mock_calls(flag): return sum(1 for l in open(os.path.join(mockdir, "calls.log")) if flag in l)
+# Without permission the camera must go quiet: servers closed and removed from discovery, so an NVR (UniFi Protect)
+# sees one steady "offline" instead of connecting to a stream with no video, over and over.
+offline_rt = [c for d in FAKE_DISCOVERIES for c in getattr(d, "all_seen", []) if c.spec["id"] == win["id"]][-1]
+ok(wait_for(lambda: offline_rt.rtsp is None and offline_rt.onvif is None, 5), "no permission -> RTSP and ONVIF servers are closed")
+ok(all(offline_rt not in d.cams for d in FAKE_DISCOVERIES), "no permission -> removed from WS-Discovery (Bye sent)")
+ok(not port_open(offline_rt.rtsp_port) and not port_open(offline_rt.onvif_port), "no permission -> RTSP/ONVIF ports refuse connections")
+starts = mock_calls("--capture-window")
+time.sleep(1.5)
+ok(mock_calls("--capture-window") == starts and mock_calls("--check-permission") >= 2, "no permission -> no capture restart loop, only cheap permission checks")
+ok("offline" in cam_state(win["id"])["detail"], "detail tells the user the camera is offline until permission is granted")
+set_permission(True)
+ok(wait_for(lambda: cam_state(win["id"])["state"] == "running", 10), "permission granted -> camera comes back by itself")
+ok(wait_for(lambda: port_open(offline_rt.rtsp_port) and port_open(offline_rt.onvif_port), 5) and any(offline_rt in d.cams for d in FAKE_DISCOVERIES), "...servers reopened and re-announced")
 req("POST", f"/api/cameras/{win['id']}/stop"); wait_for(lambda: cam_state(win["id"])["state"] == "stopped", 8)
+ok(wait_for(lambda: not port_open(offline_rt.rtsp_port) and not port_open(offline_rt.onvif_port), 5), "stop closes the servers")
+set_permission(False)
+req("POST", f"/api/cameras/{win['id']}/start")
+ok(wait_for(lambda: cam_state(win["id"])["state"] == "error", 10) and wait_for(lambda: offline_rt.rtsp is None, 5), "second denied start also goes offline")
+req("POST", f"/api/cameras/{win['id']}/stop"); ok(wait_for(lambda: cam_state(win["id"])["state"] == "stopped", 8), "stop while offline waiting ends the camera")
 set_permission(True)
 s, b, _ = req("PUT", f"/api/cameras/{web['id']}", {"source_type": "display", "name": "Radar display", "display_id": 1})
 ok(s == 200 and json.loads(b)["source_type"] == "display", "webpage camera can be switched to a display camera")

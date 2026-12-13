@@ -7,6 +7,7 @@ RTSP/ONVIF pipeline.
 
 import base64
 import functools
+import json
 import os
 import platform
 import shutil
@@ -55,6 +56,13 @@ HELPER_EXIT = {
     5: "Mac window and display cameras need macOS 12.3 or later",
     6: "screen capture failed",
 }
+
+
+PERMISSION_POLL_SECONDS = 10   # how often an offline camera re-checks Screen Recording permission
+
+
+class CapturePermissionDenied(RuntimeError):
+    """macOS Screen Recording is not granted. Retrying cannot help until the user allows it."""
 
 
 def validate_page_url(value):
@@ -577,6 +585,7 @@ class CameraRuntime:
         self._cdp = None
         self._helper = None
         self.onvif = None
+        self._primary_ip = None
         self.rtsp = None
         self.frames = 0
         self._next_frame = 0.0
@@ -718,19 +727,8 @@ class CameraRuntime:
             self.device_xaddr = f"http://{self.advertised_ip}:{self.onvif_port}/onvif/device_service"
             self.media_xaddr = f"http://{self.advertised_ip}:{self.onvif_port}/onvif/media_service"
 
-            error = discovery.start(primary)
-            if error:
-                self.log(error)
-            self.rtsp = rtsp_server.RtspServer(self.rtsp_port, self.advertised_ip, self.log)
-            self.rtsp.fps = self.fps
-            self.rtsp.level_idc = self.level_idc
-            self.rtsp.should_stop = self._stop.is_set
-            self._listen(self.rtsp.start, self.rtsp_port)
-            self.onvif = onvif_server.OnvifServer(self, self.log)
-            self._listen(lambda: self.onvif.start(should_stop=self._stop.is_set), self.onvif_port)
-            discovery.add(self)
-            self.log(f"{self.name}: ONVIF {self.device_xaddr}")
-            self.log(f"{self.name}: RTSP {self.rtsp_url}")
+            self._primary_ip = primary
+            self._serve(discovery)
 
             announced = False
             failures = 0
@@ -749,6 +747,13 @@ class CameraRuntime:
                     started_at = time.monotonic()
                     self._capture_loop()
                     break
+                except CapturePermissionDenied as error:
+                    if self._stop.is_set():
+                        break
+                    started_at = None
+                    if not self._go_offline_for_permission(discovery, error):
+                        break
+                    failures = 0
                 except Exception as error:
                     if self._stop.is_set():
                         break
@@ -778,6 +783,74 @@ class CameraRuntime:
             if self.state != "error":
                 self.state = "stopped"
                 self.detail = "Stopped"
+
+    def _serve(self, discovery):
+        """Open this camera's discovery entry, RTSP server and ONVIF server."""
+        error = discovery.start(self._primary_ip)
+        if error:
+            self.log(error)
+        self.rtsp = rtsp_server.RtspServer(self.rtsp_port, self.advertised_ip, self.log)
+        self.rtsp.fps = self.fps
+        self.rtsp.level_idc = self.level_idc
+        self.rtsp.should_stop = self._stop.is_set
+        self._listen(self.rtsp.start, self.rtsp_port)
+        self.onvif = onvif_server.OnvifServer(self, self.log)
+        self._listen(lambda: self.onvif.start(should_stop=self._stop.is_set), self.onvif_port)
+        discovery.add(self)
+        self.log(f"{self.name}: ONVIF {self.device_xaddr}")
+        self.log(f"{self.name}: RTSP {self.rtsp_url}")
+
+    def _unserve(self, discovery):
+        """Close the servers and say goodbye on the network, so NVRs see a clean, steady 'offline'."""
+        try:
+            discovery.remove(self)
+        except Exception:
+            pass
+        self._stop_servers()
+
+    def _stop_servers(self):
+        # stop() and the capture thread's own cleanup can both get here; take each server once.
+        with _SHUTDOWN_LOCK:
+            rtsp, self.rtsp = self.rtsp, None
+            onvif, self.onvif = self.onvif, None
+        if rtsp is not None:
+            rtsp.stop()
+        if onvif is not None:
+            onvif.stop()
+
+    def _go_offline_for_permission(self, discovery, error):
+        """Screen Recording is missing. Keeping the servers up makes Protect connect, get no video and drop the
+        camera over and over (hundreds of connect/disconnect events an hour). Go quiet instead, then come back
+        by itself as soon as the permission is granted."""
+        self._shutdown_capture()
+        self._unserve(discovery)
+        self.state = "error"
+        self.detail = f"{error}. The camera is offline until then and starts again by itself."
+        self.log(f"{self.name} capture stopped: {error}. Taking the camera offline so Protect stops reconnecting; "
+                 "it comes back by itself once Screen Recording is allowed.")
+        if not self._wait_for_permission():
+            return False
+        self._serve(discovery)
+        self.log(f"{self.name}: Screen Recording is allowed now; starting capture.")
+        return True
+
+    def _permission_granted(self):
+        helper = screencap_path()
+        if not helper:
+            return False
+        try:
+            result = subprocess.run([helper, "--check-permission"], capture_output=True, timeout=10,
+                                    **platform_compat.popen_kwargs())
+            return bool(json.loads(result.stdout.decode("utf-8", "replace") or "{}").get("granted"))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+
+    def _wait_for_permission(self):
+        """Poll until Screen Recording is granted. False when the camera is stopped first."""
+        while not self._stop.wait(PERMISSION_POLL_SECONDS):
+            if self._permission_granted():
+                return True
+        return False
 
     def _listen(self, start, port):
         """Bind one of this camera's servers (they retry briefly themselves). If the port stays taken, name the holder."""
@@ -1066,7 +1139,7 @@ class CameraRuntime:
                     _DDAGRAB_BROKEN.set()   # Desktop Duplication unavailable (RDP, old GPU): use gdigrab next time
                     raise RuntimeError("Desktop Duplication capture did not start; switching to GDI capture")
                 reason = HELPER_EXIT.get(code, f"the capture helper exited (status {code})")
-                raise RuntimeError(reason[0].upper() + reason[1:])
+                raise (CapturePermissionDenied if code == 4 else RuntimeError)(reason[0].upper() + reason[1:])
             self._check_encoder()
             # The helper only sends a frame when the picture changes; repeat the last one so
             # the encoder and RTSP clients see a steady frame rate.
@@ -1505,8 +1578,9 @@ class CameraRuntime:
             if not chunk:
                 break
             self.h264_bytes += len(chunk)
-            if self.rtsp is not None:
-                self.rtsp.feed(chunk)
+            rtsp = self.rtsp
+            if rtsp is not None:
+                rtsp.feed(chunk)
 
     def _read_ffmpeg_log(self):
         stream = self._ffmpeg.stderr if self._ffmpeg else None
@@ -1532,14 +1606,7 @@ class CameraRuntime:
         if memory is not None:
             memory.flush()   # save a window position that has not settled yet, before Chrome goes away
         self._shutdown_capture()
-        # stop() and the capture thread's own cleanup can both get here; take each server once.
-        with _SHUTDOWN_LOCK:
-            rtsp, self.rtsp = self.rtsp, None
-            onvif, self.onvif = self.onvif, None
-        if rtsp is not None:
-            rtsp.stop()
-        if onvif is not None:
-            onvif.stop()
+        self._stop_servers()
 
     def _release_alias(self):
         if self.owns_alias and self.alias_iface and self.advertised_ip:
