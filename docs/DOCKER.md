@@ -104,6 +104,8 @@ A 1280x720 page at 10 fps costs roughly one CPU core in software, far less with 
 * ONVIF credentials default to `admin` / `admin` like the desktop apps; change them in Settings.
 * Secrets in `/data/secrets.json` are protected by file permissions, not encrypted (a key would have to live in the same volume).
 
+Image signing (for example cosign / Sigstore with build provenance) is on the roadmap, so you'll be able to verify that the image you pull came from this project. There's no date yet.
+
 ## Licenses
 
 Chromium and FFmpeg in the image are Debian's packages. Debian builds ffmpeg with GPL components (libx264), so the

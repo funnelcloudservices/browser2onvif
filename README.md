@@ -124,7 +124,7 @@ Or clear the download quarantine flag from Terminal:
 xattr -dr com.apple.quarantine /Applications/Browser2ONVIF.app
 ```
 
-You only need to do this once; in-app updates keep working afterwards.
+You only need to do this once; in-app updates keep working afterwards. Apple Developer ID signing and notarization are on the [roadmap](#roadmap-code-signing), which should remove this step.
 
 ### Screen Recording "not granted" after updating (macOS alpha)
 
@@ -227,6 +227,14 @@ Browser2ONVIF includes a built-in, dependency-free update checker (`updater.py`)
 | `build_expiry.py` | Opt-in alpha / beta build expiry (reads the `B2O*` keys in `Info.plist`; blocks starting cameras once expired, never touches `cameras.json`) |
 | `build_dmg.sh`, `scripts/generate_dmg_bg.py` | Drag-to-install .dmg packaging and its Retina background art |
 
+## Roadmap: code signing
+
+Signed builds are planned for every platform. There's no release date yet, and the steps above stay in place until each one ships.
+
+- **macOS:** Apple Developer ID signing plus Apple notarization. This should remove the Gatekeeper "unidentified developer" / **Open Anyway** step on first launch and let macOS keep permissions such as Screen Recording across updates, so you see fewer security prompts and approvals.
+- **Windows:** Authenticode code signing for the installer and `Browser2ONVIF.exe`. This should reduce or remove SmartScreen "Windows protected your PC" / unknown publisher warnings.
+- **Docker:** signed container images (for example cosign / Sigstore with build provenance) so you can verify the image you pull really came from this project. Docker has no OS prompts, so this is about verification and trust rather than fewer approvals.
+
 ## License
 
 Proprietary — All Rights Reserved. See [LICENSE](LICENSE).
@@ -254,7 +262,7 @@ Build on Windows (Python 3.10+; PyInstaller, Pillow, a pinned and SHA-256-verifi
 powershell -ExecutionPolicy Bypass -File windows\build_win.ps1 -Channel beta
 ```
 
-The installer offers a desktop shortcut, Open at sign-in, Windows Firewall rules (UDP 3702 discovery, TCP 8100-8199 ONVIF, TCP 8600-8699 RTSP) and an optional "always run as administrator" switch for dedicated camera IPs. The ONVIF login is still `admin` / `admin` unless you change it in Settings.
+The installer offers a desktop shortcut, Open at sign-in, Windows Firewall rules (UDP 3702 discovery, TCP 8100-8199 ONVIF, TCP 8600-8699 RTSP) and an optional "always run as administrator" switch for dedicated camera IPs. The ONVIF login is still `admin` / `admin` unless you change it in Settings. If SmartScreen shows "Windows protected your PC", click **More info → Run anyway**; Authenticode code signing is on the [roadmap](#roadmap-code-signing) to reduce these warnings.
 
 GitHub Actions (`.github/workflows/build-release.yml`) runs every test suite, then builds the macOS `.dmg` and the Windows `Setup.exe` (with `.sha256` files) from the same commit. Pushing a `v*` tag also creates a draft GitHub Release with both installers.
 
@@ -276,6 +284,7 @@ docker compose exec browser2onvif cat /data/ui-token   # then open http://<docke
   `/data/ui-token`), optionally plus a password (`B2O_UI_PASSWORD`). The macOS and Windows apps stay bound to 127.0.0.1.
 * Settings, logs, Chromium profiles and secrets (0600 `secrets.json`) live in the `/data` volume.
 * GPU encoding: pass `/dev/dri` (Intel / AMD VA-API) or use the NVIDIA runtime; without a GPU it falls back to software H.264.
+* Signed images (cosign / Sigstore with provenance) are on the [roadmap](#roadmap-code-signing) so you can verify the image.
 
 ### Unraid (3 steps)
 
