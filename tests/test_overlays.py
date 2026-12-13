@@ -1,3 +1,6 @@
+import shutil
+import subprocess
+import types
 #!/usr/bin/env python3
 """Camera overlay tests: rendering, compositing, placement, caching, asset upload API and config persistence.
 
@@ -237,6 +240,20 @@ class CompositeTests(unittest.TestCase):
         self.assertIs(runtime._overlay_frame(source), source)   # failures never stop the stream
         self.assertFalse(runtime.overlays.active)
 
+    def test_raw_frame_stays_clean(self):
+        log = []
+        spec = {"id": "12345678-cccc", "name": "Cam", "url": "https://example.com", "overlays": [{"type": "clock"}]}
+        runtime = camera.CameraRuntime(spec, log.append)
+        self.assertEqual(runtime.raw_jpeg, b"")
+        source = jpeg()
+        out = runtime._overlay_frame(source)
+        self.assertIs(runtime.raw_jpeg, source)          # the Overlays editor gets the un-overlaid picture
+        self.assertIs(runtime.latest_output, out)
+        self.assertNotEqual(runtime.latest_output, runtime.raw_jpeg)
+        plain = camera.CameraRuntime({"id": "12345678-dddd", "name": "Old", "url": "https://example.com"}, log.append)
+        plain._overlay_frame(source)
+        self.assertIs(plain.raw_jpeg, plain.latest_output)   # no overlays: one shared reference, no extra memory
+
 
 class AssetTests(unittest.TestCase):
     def setUp(self):
@@ -400,6 +417,33 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn("overlays", spec)
 
 
+class RawSnapshotTests(ServerTests):
+    """GET /api/cameras/<id>/snapshot?raw=1 serves the clean frame behind the Overlays preview."""
+
+    CAM = "aaaaaaaa-0000"
+
+    def tearDown(self):
+        self.ctl.runtimes.pop(self.CAM, None)
+
+    def test_raw_snapshot(self):
+        path = "/api/cameras/%s/snapshot?raw=1" % self.CAM
+        self.assertEqual(self.request("GET", path, token="")[0], 401)
+        self.assertEqual(self.request("GET", path, token="wrong" * 8)[0], 401)
+        self.assertEqual(self.request("GET", path)[0], 404)                 # no runtime yet
+        self.assertEqual(self.request("GET", "/api/cameras/bbbbbbbb-9999/snapshot?raw=1")[0], 404)
+        runtime = types.SimpleNamespace(state="running", raw_jpeg=b"", latest_output=b"", latest_jpeg=b"")
+        self.ctl.runtimes[self.CAM] = runtime
+        self.assertEqual(self.request("GET", path)[0], 404)                 # running, no frame captured yet
+        runtime.raw_jpeg, runtime.latest_output, runtime.latest_jpeg = b"RAW", b"OVL", b"RAW"
+        status, ctype, data = self.request("GET", path)
+        self.assertEqual((status, ctype, data), (200, "image/jpeg", b"RAW"))
+        status, _, data = self.request("GET", "/api/cameras/%s/snapshot" % self.CAM)
+        self.assertEqual((status, data), (200, b"OVL"))                     # normal snapshot keeps overlays
+        runtime.state = "stopped"
+        self.assertEqual(self.request("GET", path)[0], 404)
+        self.assertEqual(self.request("GET", "/api/cameras/%s/snapshot" % self.CAM)[0], 204)
+
+
 class WiringTests(unittest.TestCase):
     def read(self, *parts):
         with open(os.path.join(ROOT, *parts), encoding="utf-8") as handle:
@@ -418,6 +462,21 @@ class WiringTests(unittest.TestCase):
             self.assertIn(marker, html)
         for marker in ("/api/overlays/assets", "overlays: overlayBody()", "renderOvPreview", "ovPlace"):
             self.assertIn(marker, js)
+
+    def test_ui_live_frame_preview(self):
+        html, js, css = self.read("ui", "index.html"), self.read("ui", "app.js"), self.read("ui", "styles.css")
+        for marker in ('id="ovFrame"', 'id="ovFrameRefresh"', 'id="ovFrameHint"', "Start camera to preview live feed"):
+            self.assertIn(marker, html)
+        for marker in ("&raw=1", "startOvFrame(cam)", "stopOvFrame();", "box.style.aspectRatio", "'fill' : 'contain'"):
+            self.assertIn(marker, js)
+        close = js[js.index("function closeModal()"):]
+        self.assertIn("stopOvFrame()", close[:close.index("\n  }")])          # no refresh timer leaks after close
+        self.assertIn(".ov-frame", css)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_app_js_syntax(self):
+        result = subprocess.run(["node", "--check", os.path.join(ROOT, "ui", "app.js")], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_diagnostics_never_leak_asset_names(self):
         import diagnostics

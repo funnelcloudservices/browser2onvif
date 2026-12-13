@@ -601,6 +601,9 @@
   let ovState = [];
   let ovAssets = [];
   let ovTimer = 0;
+  let ovFrameTimer = 0;     // refreshes the live frame behind the overlay preview while the modal is open
+  let ovFrameCam = null;    // id of the running camera whose raw frame is shown, or null
+  let ovFrameSeq = 0;
   let ovUploadTarget = null;
   const pad2 = (n) => String(n).padStart(2, '0');
   const ovAssetUrl = (name) => '/api/overlays/assets/' + encodeURIComponent(name) + '?token=' + encodeURIComponent(token);
@@ -646,7 +649,11 @@
     box.querySelectorAll('.ov-item-prev').forEach((n) => n.remove());
     if (!ovState.length) return;
     const width = box.clientWidth || 520;
-    const scale = (width * 9 / 16) / 720;   // overlay sizes are defined at 720p
+    const res = ovPreviewSize();
+    box.style.aspectRatio = res.width + ' / ' + res.height;   // match the stream so placement is exact
+    const label = $('#ovPreviewLabel');
+    if (label) label.textContent = 'Preview · ' + res.width + '×' + res.height;
+    const scale = (width * res.height / res.width) / 720;   // overlay sizes are defined at 720p
     const now = new Date();
     for (const o of ovState) {
       if (!o.enabled) continue;
@@ -867,12 +874,71 @@
     } catch (err) { toast(err.message, 'error'); }
   }
 
+  // The stream size chosen in the form (falls back to 1280x720 while a custom size is half typed).
+  function ovPreviewSize() {
+    try {
+      const r = readResolution();
+      if (r.width > 0 && r.height > 0) return r;
+    } catch (_) { /* fall through */ }
+    return { width: 1280, height: 720 };
+  }
+
+  // Live raw (un-overlaid) frame behind the preview, so overlays can be placed against what the camera sees.
+  function loadOvFrame() {
+    const frame = $('#ovFrame');
+    if (!frame) return;
+    const id = ovFrameCam;
+    if (!id) { showOvFrame(false); return; }
+    const seq = ++ovFrameSeq;
+    const next = new Image();
+    next.onload = () => {
+      if (seq !== ovFrameSeq || id !== ovFrameCam) return;
+      frame.src = next.src;
+      showOvFrame(true);
+    };
+    next.onerror = () => { if (seq === ovFrameSeq) showOvFrame(false); };
+    next.src = snapshotUrl(id) + '&raw=1';
+  }
+
+  function showOvFrame(on) {
+    const frame = $('#ovFrame');
+    const box = $('#ovPreview');
+    if (!frame || !box) return;
+    frame.hidden = !on;
+    // With overlays on, the server letterboxes the source into the stream size (Stretch is drawn like Fit),
+    // so "contain" matches the NVR picture; "fill" only applies to a Stretch camera's plain stream.
+    frame.style.objectFit = $('#camFit').value === 'stretch' && !ovState.some((o) => o.enabled) ? 'fill' : 'contain';
+    box.classList.toggle('has-frame', on);
+    $('#ovFrameHint').hidden = on;
+    $('#ovFrameRefresh').hidden = !ovFrameCam;
+    if (!on) frame.removeAttribute('src');
+  }
+
+  function startOvFrame(cam) {
+    stopOvFrame();
+    ovFrameCam = cam && isActive(cam) ? cam.id : null;
+    showOvFrame(false);
+    if (!ovFrameCam) return;
+    loadOvFrame();
+    ovFrameTimer = setInterval(() => {
+      if ($('#cameraModal').classList.contains('open')) loadOvFrame(); else stopOvFrame();
+    }, 3500);
+  }
+
+  function stopOvFrame() {
+    clearInterval(ovFrameTimer);
+    ovFrameTimer = 0;
+    ovFrameCam = null;
+    ovFrameSeq++;   // drop any frame still loading
+  }
+
   function openOverlays(cam) {
     ovState = cam && Array.isArray(cam.overlays) ? JSON.parse(JSON.stringify(cam.overlays)) : [];
     renderOvList();
     loadOvAssets().then(renderOvList);
     clearInterval(ovTimer);
     ovTimer = setInterval(() => { if ($('#cameraModal').classList.contains('open')) renderOvPreview(); else clearInterval(ovTimer); }, 1000);
+    startOvFrame(cam);
   }
 
   function overlayBody() {
@@ -888,6 +954,10 @@
     });
     $('#ovFile').addEventListener('change', uploadOvAsset);
     window.addEventListener('resize', renderOvPreview);
+    $('#ovFrameRefresh').addEventListener('click', loadOvFrame);
+    $('#camFit').addEventListener('change', () => { if (ovFrameCam) showOvFrame(!$('#ovFrame').hidden); });
+    ['#camRes', '#camWidth', '#camHeight'].forEach((sel) => $(sel).addEventListener('input', renderOvPreview));
+    $('#camRes').addEventListener('change', renderOvPreview);
   }
 
   function openModal(cam) {
@@ -929,6 +999,8 @@
 
   function closeModal() {
     $('#cameraModal').classList.remove('open');
+    stopOvFrame();
+    clearInterval(ovTimer);
     editingId = null;
   }
 

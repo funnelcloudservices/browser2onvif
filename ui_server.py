@@ -1372,7 +1372,13 @@ class Handler(BaseHTTPRequestHandler):
             if not ctl.find(match.group(1)):
                 return self._error(404, "No camera with that id.")
             runtime = ctl.runtimes.get(match.group(1))
-            frame = (getattr(runtime, "latest_output", b"") or runtime.latest_jpeg) if runtime and runtime.state == "running" else b""
+            running = bool(runtime and runtime.state == "running")
+            if query.get("raw") == ["1"]:   # the clean frame (no overlays) the Overlays editor draws behind its preview
+                frame = (getattr(runtime, "raw_jpeg", b"") or getattr(runtime, "latest_jpeg", b"")) if running else b""
+                if not frame:
+                    return self._error(404, "No live frame yet.")
+                return self._send(200, frame, "image/jpeg")
+            frame = (getattr(runtime, "latest_output", b"") or runtime.latest_jpeg) if running else b""
             if not frame:
                 return self._send(204)
             return self._send(200, frame, "image/jpeg")

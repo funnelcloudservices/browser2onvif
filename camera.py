@@ -558,6 +558,7 @@ class CameraRuntime:
         self.media_xaddr = ""
         self.latest_jpeg = b""
         self.latest_output = b""   # the newest frame as sent to the encoder (overlays drawn); snapshots use it
+        self.raw_jpeg = b""        # the same frame before overlays (shares latest_output's bytes when none are on)
         self.overlays = overlays.OverlayCompositor.from_spec(spec, log=log)
         self.owns_alias = False
         self.alias_iface = ""
@@ -1105,6 +1106,7 @@ class CameraRuntime:
 
     def _overlay_frame(self, jpeg):
         """Draw this camera's overlays onto a JPEG frame. Any failure streams the plain frame instead."""
+        self.raw_jpeg = jpeg   # a reference, not a copy: the Overlays editor previews the clean picture
         compositor = getattr(self, "overlays", None)
         if compositor is None or not compositor.active:
             self.latest_output = jpeg

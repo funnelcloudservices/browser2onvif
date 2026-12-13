@@ -425,7 +425,10 @@
           <div class="cap-notice-text"><strong>Overlays unavailable in this build</strong><span id="ovNoticeText"></span></div>
         </div>
         <div id="ovPreview" class="ov-preview" aria-label="Overlay preview" hidden>
-          <span class="ov-preview-label">Preview &middot; 16:9</span>
+          <img id="ovFrame" class="ov-frame" alt="" hidden>
+          <span class="ov-preview-label" id="ovPreviewLabel">Preview &middot; 16:9</span>
+          <span id="ovFrameHint" class="ov-frame-hint">Start camera to preview live feed behind overlays</span>
+          <button type="button" id="ovFrameRefresh" class="ov-frame-refresh" title="Grab the camera's latest frame" hidden>&#x21bb; Refresh frame</button>
         </div>
         <div id="ovList" class="ov-list"></div>
         <input type="file" id="ovFile" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
