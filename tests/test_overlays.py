@@ -5,7 +5,7 @@ Runs anywhere with Pillow installed (no Mac, no Docker, no cameras):
 
     python3 tests/test_overlays.py        # or: python3 -m unittest -v tests/test_overlays.py
 """
-import base64, http.client, io, json, os, re, sys, tempfile, threading, time, unittest
+import base64, http.client, io, json, os, re, subprocess, sys, tempfile, threading, time, unittest, zipfile
 from http.server import ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -425,6 +425,71 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(summary["count"], 2)
         self.assertNotIn("secret", json.dumps(summary))
         self.assertIn("overlays.summary", self.read("diagnostics.py"))
+
+
+class MacPillowBundleTests(unittest.TestCase):
+    """The macOS app may run on Homebrew Python 3.13 or Apple's /usr/bin/python3 (CLT Python 3.9 on macOS 26/27),
+    so the bundled Pillow must carry a compiled module for every CPython it can meet (alpha.5 shipped cp313 only)."""
+
+    def read(self, *parts):
+        with open(os.path.join(ROOT, *parts), encoding="utf-8") as handle:
+            return handle.read()
+
+    def section(self):
+        text = self.read("build_app.sh")
+        return text[text.index("# BEGIN pillow-bundle"):text.index("# END pillow-bundle")]
+
+    def test_pins_a_pillow_that_covers_python_39_to_314(self):
+        block = self.section()
+        self.assertIn('PILLOW_VERSION="$' + '{B2O_PILLOW_VERSION:-11.3.0}"', block)
+        self.assertIn("3.9 3.10 3.11 3.12 3.13 3.14", block)
+        self.assertNotIn("--abi cp313", block)
+        self.assertIn('--abi "$abi"', block)
+
+    def test_main_m_can_fall_back_to_system_python_39(self):
+        self.assertIn('@"/usr/bin/python3"', self.read("macos_shell", "main.m"))
+
+    def test_pylib_is_signed_before_the_bundle(self):
+        text = self.read("build_app.sh")
+        sign_pylib = text.index('find "$STAGE/Contents/Resources/pylib" -type f')
+        sign_bundle = text.index('codesign --force --deep --sign - "$STAGE"')
+        self.assertLess(sign_pylib, sign_bundle)
+        self.assertIn("'*.dylib'", text[sign_pylib:sign_bundle])
+
+    def test_overlays_puts_pylib_first(self):
+        self.assertIn("sys.path.insert(0, _PYLIB)", self.read("overlays.py"))
+
+    def merge(self, wheels, dest):
+        block = self.section()
+        script = block[block.index("<<'PYUNZIP'\n") + len("<<'PYUNZIP'\n"):block.index("\nPYUNZIP\n")]
+        return subprocess.run([sys.executable, "-", dest] + wheels, input=script, text=True, capture_output=True)
+
+    def fake_wheel(self, folder, abi, shared=b"# shared\n"):
+        path = os.path.join(folder, "pillow-11.3.0-%s-%s-macosx_11_0_arm64.whl" % (abi, abi))
+        with zipfile.ZipFile(path, "w") as wheel:
+            wheel.writestr("PIL/__init__.py", shared)
+            wheel.writestr("PIL/.dylibs/libjpeg.62.4.0.dylib", b"dylib")
+            wheel.writestr("PIL/_imaging.cpython-%s-darwin.so" % abi[2:], abi.encode())
+            wheel.writestr("pillow-11.3.0.dist-info/WHEEL", ("Tag: %s\n" % abi).encode())
+        return path
+
+    def test_wheels_for_every_abi_merge_into_one_pylib(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wheels = [self.fake_wheel(tmp, abi) for abi in ("cp39", "cp310", "cp311", "cp312", "cp313", "cp314")]
+            dest = os.path.join(tmp, "pylib")
+            result = self.merge(wheels, dest)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            names = sorted(os.listdir(os.path.join(dest, "PIL")))
+            for minor in ("39", "310", "311", "312", "313", "314"):
+                self.assertIn("_imaging.cpython-%s-darwin.so" % minor, names)
+            self.assertTrue(os.path.isfile(os.path.join(dest, "PIL", ".dylibs", "libjpeg.62.4.0.dylib")))
+
+    def test_mixed_pillow_versions_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wheels = [self.fake_wheel(tmp, "cp39"), self.fake_wheel(tmp, "cp313", shared=b"# other\n")]
+            result = self.merge(wheels, os.path.join(tmp, "pylib"))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("disagree", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

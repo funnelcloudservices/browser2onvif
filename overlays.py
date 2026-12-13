@@ -24,16 +24,18 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-_PYLIB = os.path.join(HERE, "pylib")   # macOS app: Pillow unpacked from its wheel by build_app.sh
+# macOS app: Pillow 11.3.0 for CPython 3.9-3.14 merged into one folder by build_app.sh (the per-version
+# _imaging.cpython-3XX-darwin.so files sit side by side). Put it first so the bundled build always wins.
+_PYLIB = os.path.join(HERE, "pylib")
 if os.path.isdir(_PYLIB) and _PYLIB not in sys.path:
-    sys.path.append(_PYLIB)
+    sys.path.insert(0, _PYLIB)
 
 try:
     from PIL import Image, ImageDraw, ImageFont
     PIL_ERROR = ""
 except Exception as _error:  # noqa: BLE001 - any import failure just disables overlays
     Image = ImageDraw = ImageFont = None
-    PIL_ERROR = f"{type(_error).__name__}: {_error}"
+    PIL_ERROR = f"{type(_error).__name__}: {_error} [Python {sys.version_info[0]}.{sys.version_info[1]}]"
 
 OVERLAY_TYPES = ("clock", "date", "datetime", "image")
 TEXT_TYPES = ("clock", "date", "datetime")

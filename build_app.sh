@@ -152,33 +152,54 @@ done
 cp -R "$ROOT"/ui/. "$STAGE/Contents/Resources/ui/"
 
 # BEGIN pillow-bundle
-# Camera overlays (overlays.py) draw with Pillow. The app runs on Homebrew Python 3.13 in isolated mode, so the
-# official Pillow wheel (MIT-CMU; it carries its own libjpeg / zlib / FreeType) is unpacked into Contents/Resources/pylib.
-# B2O_PILLOW_WHEEL=/path/to/pillow-*.whl uses a local wheel; B2O_SKIP_PILLOW=1 skips it (overlays are then unavailable).
-PILLOW_SPEC="${B2O_PILLOW_SPEC:-pillow>=11.0,<14}"
+# Camera overlays (overlays.py) draw with Pillow. The engine runs on whichever Python main.m finds first: Homebrew
+# Python 3.13, or Apple's /usr/bin/python3 (Command Line Tools Python 3.9 - still 3.9.6 on macOS 26/27). Pillow's
+# compiled modules are CPython-minor-version specific (_imaging.cpython-39-darwin.so, -313-, ...), so a single cp313
+# wheel fails on 3.9 with "cannot import name '_imaging'". Pillow 11.3.0 is the last release with arm64 wheels for
+# every CPython from 3.9 to 3.14; its wheels are byte-identical apart from the per-ABI .so files, so all of them are
+# merged into ONE Contents/Resources/pylib (shared PIL/*.py and PIL/.dylibs, ~1 MB of extra .so per Python version).
+# B2O_PILLOW_WHEELS="a.whl b.whl" uses local wheels; B2O_SKIP_PILLOW=1 skips it (overlays are then unavailable).
+PILLOW_VERSION="${B2O_PILLOW_VERSION:-11.3.0}"
+PILLOW_PYTHONS="${B2O_PILLOW_PYTHONS:-3.9 3.10 3.11 3.12 3.13 3.14}"
 PYLIB="$STAGE/Contents/Resources/pylib"
 if [[ "${B2O_SKIP_PILLOW:-0}" == "1" ]]; then
   echo "    (B2O_SKIP_PILLOW=1: Pillow not bundled; camera overlays will be unavailable in this build)"
 else
-  echo "==> Bundling Pillow for camera overlays ($PILLOW_SPEC)"
+  echo "==> Bundling Pillow $PILLOW_VERSION for camera overlays (CPython $PILLOW_PYTHONS, arm64)"
   WHEEL_DIR="$(mktemp -d)"
-  if [[ -n "${B2O_PILLOW_WHEEL:-}" && -f "${B2O_PILLOW_WHEEL}" ]]; then
-    cp "$B2O_PILLOW_WHEEL" "$WHEEL_DIR/"
+  if [[ -n "${B2O_PILLOW_WHEELS:-${B2O_PILLOW_WHEEL:-}}" ]]; then
+    for w in ${B2O_PILLOW_WHEELS:-${B2O_PILLOW_WHEEL:-}}; do [[ -f "$w" ]] && cp "$w" "$WHEEL_DIR/"; done
   else
-    "$PY" -m pip download --quiet --disable-pip-version-check --no-deps --only-binary=:all:       --platform macosx_11_0_arm64 --python-version 3.13 --implementation cp --abi cp313       -d "$WHEEL_DIR" "$PILLOW_SPEC" || echo "    (warning: could not download Pillow)"
+    for pyver in $PILLOW_PYTHONS; do
+      abi="cp${pyver/./}"
+      "$PY" -m pip download --quiet --disable-pip-version-check --no-deps --only-binary=:all:         --platform macosx_11_0_arm64 --python-version "$pyver" --implementation cp --abi "$abi"         -d "$WHEEL_DIR" "pillow==$PILLOW_VERSION" || echo "    (warning: could not download Pillow for Python $pyver)"
+    done
   fi
-  WHEEL="$(ls "$WHEEL_DIR"/[Pp]illow-*.whl 2>/dev/null | head -n 1 || true)"
-  if [[ -n "$WHEEL" ]]; then
+  if ls "$WHEEL_DIR"/[Pp]illow-*.whl >/dev/null 2>&1; then
     mkdir -p "$PYLIB"
-    "$PY" - "$WHEEL" "$PYLIB" <<'PYUNZIP'
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as wheel:
-    for member in wheel.namelist():
-        if member.startswith("/") or ".." in member.split("/"):
-            raise SystemExit("unsafe path in wheel: " + member)
-    wheel.extractall(sys.argv[2])
+    "$PY" - "$PYLIB" "$WHEEL_DIR"/[Pp]illow-*.whl <<'PYUNZIP'
+import hashlib, sys, zipfile
+dest, wheels = sys.argv[1], sorted(sys.argv[2:])
+seen = {}
+for path in wheels:
+    with zipfile.ZipFile(path) as wheel:
+        for member in wheel.namelist():
+            if member.startswith("/") or ".." in member.split("/"):
+                raise SystemExit("unsafe path in wheel: " + member)
+            data = wheel.read(member)
+            digest = hashlib.sha256(data).hexdigest()
+            if member in seen:
+                # Only wheel metadata may differ between ABIs; shared code and .dylibs must be identical.
+                if seen[member] != digest and ".dist-info/" not in member:
+                    raise SystemExit("Pillow wheels disagree on " + member + "; use one Pillow version")
+                continue
+            seen[member] = digest
+            wheel.extract(member, dest)
+print("    merged %d wheel(s), %d files" % (len(wheels), len(seen)))
 PYUNZIP
-    echo "    bundled $(basename "$WHEEL")"
+    abis="$(ls "$PYLIB"/PIL/_imaging.cpython-*-darwin.so 2>/dev/null | sed -E 's/.*cpython-([0-9]+)-darwin.so/\1/' | sort -n | tr '\n' ' ')"
+    echo "    bundled Pillow $PILLOW_VERSION for CPython ABIs: $abis"
+    [[ " $abis" == *" 39 "* ]] || echo "    (warning: no CPython 3.9 Pillow; overlays will not work with /usr/bin/python3)"
   else
     echo "    (warning: Pillow is not bundled; camera overlays will be unavailable in this build)"
   fi
@@ -292,6 +313,11 @@ xattr -cr "$STAGE" || true
 # Sign the helper first so the bundle signature covers a signed nested binary.
 codesign --force --sign - --identifier "$BUNDLE_ID.screencap" "$STAGE/Contents/Resources/b2o-screencap" >/dev/null 2>&1 \
   || echo "    (ad-hoc codesign of b2o-screencap skipped)"
+# Ad-hoc sign every Mach-O in pylib (Pillow .so + PIL/.dylibs) first: arm64 macOS refuses to load unsigned code,
+# and codesign --deep does not descend into Contents/Resources.
+if [[ -d "$STAGE/Contents/Resources/pylib" ]]; then
+  find "$STAGE/Contents/Resources/pylib" -type f \( -name '*.so' -o -name '*.dylib' \) -print0     | xargs -0 -n 50 codesign --force --sign - >/dev/null 2>&1 || echo "    (ad-hoc codesign of pylib skipped)"
+fi
 codesign --force --deep --sign - "$STAGE" >/dev/null 2>&1 || echo "    (ad-hoc codesign skipped)"
 defaults write "$BUNDLE_ID" ApplePersistenceIgnoreState -bool YES >/dev/null 2>&1 || true
 
