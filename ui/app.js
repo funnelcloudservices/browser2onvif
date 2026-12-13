@@ -577,12 +577,18 @@
   }
 
   // ---------- UniFi ----------
+  let unifiDirty = false;
   function renderUnifi(force) {
     const u = state.unifi || {};
     const host = $('#unifiHost');
     const user = $('#unifiUser');
-    if (force || document.activeElement !== host) host.value = u.host || '';
-    if (force || document.activeElement !== user) user.value = u.username || '';
+    // Typed-but-unsaved values are never overwritten by a background refresh (the 2s state heartbeat re-renders
+    // this form; guarding only the focused input wiped the address as soon as focus moved on).
+    if (force || !unifiDirty) {
+      host.value = u.host || '';
+      user.value = u.username || '';
+      unifiDirty = false;
+    }
     $('#unifiPassword').placeholder = u.password_saved ? 'Saved in Keychain \u2014 leave blank to keep' : 'Local admin password';
     $('#unifiKey').placeholder = u.api_key_saved ? 'Saved in Keychain \u2014 leave blank to keep' : 'Integration API key';
     for (const [id, saved] of [['#pwBadge', u.password_saved], ['#keyBadge', u.api_key_saved]]) {
@@ -624,6 +630,7 @@
       $('#unifiPassword').value = '';
       $('#unifiKey').value = '';
       state.unifi = Object.assign({}, state.unifi, result);
+      unifiDirty = false;
       renderUnifi(true);
     }
   }
@@ -642,6 +649,7 @@
       resetSecretFields();
       $('#unifiPassword').value = '';
       $('#unifiKey').value = '';
+      unifiDirty = false;   // the console address and login were saved by the check
       showUnifiResult(result.message, result.ok);
     } catch (err) {
       showUnifiResult(err.message, false);
@@ -666,6 +674,7 @@
     button.textContent = 'Reset Pinned Certificate';
     try {
       const result = await api('/api/unifi/reset-pin', { method: 'POST', body: { host: $('#unifiHost').value.trim() } });
+      unifiDirty = false;   // the console address and login were saved by the check
       showUnifiResult(result.message, result.ok);
     } catch (err) {
       showUnifiResult(err.message, false);
@@ -1581,6 +1590,10 @@
     });
 
     $('#unifiForm').addEventListener('submit', saveUnifi);
+    ['#unifiHost', '#unifiUser'].forEach((sel) => {
+      $(sel).addEventListener('input', () => { unifiDirty = true; });
+      $(sel).addEventListener('change', () => { unifiDirty = true; });
+    });
     $('#unifiCheck').addEventListener('click', checkUnifi);
     $('#unifiResetPin').addEventListener('click', resetUnifiPin);
 
