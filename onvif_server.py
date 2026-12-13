@@ -11,6 +11,7 @@ from xml.sax.saxutils import escape
 
 import onvif_credentials
 import platform_compat
+import process_guard
 
 
 WIDTH = 1280
@@ -79,6 +80,16 @@ MEDIA_ACTIONS = {
 }
 
 
+class _OnvifHTTPServer(ThreadingHTTPServer):
+    """SO_REUSEADDR on macOS / Linux, SO_EXCLUSIVEADDRUSE on Windows (see process_guard)."""
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def server_bind(self):
+        process_guard.prepare_listen_socket(self.socket)
+        super().server_bind()
+
+
 class OnvifServer:
     def __init__(self, camera, log):
         self.camera = camera
@@ -86,8 +97,15 @@ class OnvifServer:
         self.httpd = None
         self.thread = None
 
-    def start(self):
-        server = ThreadingHTTPServer((platform_compat.server_bind_ip(self.camera.advertised_ip), self.camera.onvif_port), Handler)
+    def start(self, should_stop=None):
+        server = _OnvifHTTPServer((platform_compat.server_bind_ip(self.camera.advertised_ip), self.camera.onvif_port),
+                                  Handler, bind_and_activate=False)
+        try:
+            process_guard.bind_with_retry(server.server_bind, should_stop=should_stop)
+            server.server_activate()
+        except OSError:
+            server.server_close()
+            raise
         server.camera = self.camera
         server.log = self.log
         self.httpd = server

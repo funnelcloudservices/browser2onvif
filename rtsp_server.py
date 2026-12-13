@@ -9,6 +9,7 @@ import threading
 import time
 
 import platform_compat
+import process_guard
 
 
 MAX_NAL = 1200
@@ -157,6 +158,7 @@ class RtspServer:
         self.log = log
         self.path = "/live"
         self.running = False
+        self.should_stop = None   # callable; ends bind retries early when the camera is stopping
         self.sock = None
         self.thread = None
         self.clients = []
@@ -178,9 +180,14 @@ class RtspServer:
 
     def start(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((platform_compat.server_bind_ip(self.advertised_ip), self.port))
-        sock.listen(16)
+        process_guard.prepare_listen_socket(sock)
+        try:
+            process_guard.bind_with_retry(lambda: sock.bind((platform_compat.server_bind_ip(self.advertised_ip), self.port)),
+                                          should_stop=self.should_stop)
+            sock.listen(16)
+        except OSError:
+            sock.close()
+            raise
         sock.settimeout(0.5)
         self.sock = sock
         self.running = True

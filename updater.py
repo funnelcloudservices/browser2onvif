@@ -882,7 +882,13 @@ if alive; then
     log "app still running after 25s; asking it to quit"
     for p in $PIDS; do kill -TERM "$p" 2>/dev/null; done
     i=0
-    while alive && [ "$i" -lt 5 ]; do sleep 1; i=$((i + 1)); done
+    while alive && [ "$i" -lt 10 ]; do sleep 1; i=$((i + 1)); done
+    if alive; then
+        log "app did not quit after SIGTERM; forcing it"
+        for p in $PIDS; do kill -KILL "$p" 2>/dev/null; done
+        i=0
+        while alive && [ "$i" -lt 5 ]; do sleep 1; i=$((i + 1)); done
+    fi
     if alive; then
         log "app did not quit; update aborted, nothing was changed"
         detach
@@ -891,6 +897,10 @@ if alive; then
     fi
 fi
 
+# Anything still running out of the old bundle (engine, bundled ffmpeg, capture helper) would keep the
+# cameras' ports; end it so the new version binds cleanly.
+/usr/bin/pkill -TERM -f "$TARGET_APP/Contents/" >/dev/null 2>&1 && sleep 1
+/usr/bin/pkill -KILL -f "$TARGET_APP/Contents/" >/dev/null 2>&1
 log "swapping app bundle"
 rm -rf "$BACKUP_APP"
 if mv "$TARGET_APP" "$BACKUP_APP" \

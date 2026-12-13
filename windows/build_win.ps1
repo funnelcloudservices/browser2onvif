@@ -143,7 +143,7 @@ $dist = Join-Path $Root "dist"
 $work = Join-Path $Root "build\pyinstaller"
 if (Test-Path (Join-Path $dist "Browser2ONVIF")) { Remove-Item (Join-Path $dist "Browser2ONVIF") -Recurse -Force }
 $hidden = @("app_core","build_expiry","camera","cdp","diagnostics","discovery","netutil","nvr_integrations","onvif_credentials",
-            "onvif_server","overlays","platform_compat","platform_win","rtsp_server","ui_server","unifi","updater","PIL.Image","PIL.ImageDraw","PIL.ImageFont")
+            "onvif_server","overlays","platform_compat","platform_win","process_guard","rtsp_server","ui_server","unifi","updater","PIL.Image","PIL.ImageDraw","PIL.ImageFont")
 $pyiArgs = @("--noconfirm", "--clean", "--windowed", "--name", "Browser2ONVIF", "--icon", "$Root\assets\AppIcon.ico",
              "--distpath", $dist, "--workpath", $work, "--specpath", $work, "--paths", $Root,
              "--add-data", "$Root\ui;ui", "--add-data", "$Root\assets\AppIcon.png;assets",

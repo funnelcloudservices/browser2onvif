@@ -45,6 +45,7 @@ if HERE not in sys.path:
 import app_core  # noqa: E402
 import build_expiry  # noqa: E402
 import camera  # noqa: E402
+import process_guard  # noqa: E402
 import diagnostics  # noqa: E402
 import discovery  # noqa: E402
 import netutil  # noqa: E402
@@ -619,15 +620,17 @@ class Controller:
         status = self.build_expiry()
         return status["message"] if status["expired"] else ""
 
+    instance_block = ""   # set by main() when another Browser2ONVIF engine already owns the cameras
+
     def ensure_can_start(self):
         """Raise RuntimeError (HTTP 409) when this alpha / beta build has expired. Stopping, editing,
         the update routes, /api/state and Settings are never blocked, and cameras.json is never touched."""
-        message = self.expiry_block()
+        message = self.expiry_block() or self.instance_block
         if message:
             raise RuntimeError(message)
 
     def start_many(self, specs):
-        message = self.expiry_block()
+        message = self.expiry_block() or self.instance_block
         if message:   # also covers start-on-open and any other caller; nothing is started or changed
             self.log(message)
             return
@@ -640,6 +643,11 @@ class Controller:
                     runtime = self.runtimes.get(spec["id"])
                     if runtime and runtime.state in ACTIVE:
                         continue
+                    if runtime and callable(getattr(runtime, "is_alive", None)) and runtime.is_alive():
+                        # An "error" camera whose capture keeps retrying still holds its ONVIF / RTSP ports.
+                        # Replacing it without stopping it leaked that run and broke the new one with
+                        # "[Errno 48] Address already in use". Its IP alias stays for the new run.
+                        runtime.stop(self.discovery, release_alias=False)
                     pending.append(spec)
             if not pending:
                 return
@@ -1131,6 +1139,20 @@ class Controller:
         self.background(self._install_update_worker, result, name="update-install")
         return state
 
+    def stop_for_update(self):
+        """Release every camera port before the new version starts: stop the cameras (ONVIF / RTSP servers,
+        ffmpeg, Chrome, capture helpers) and end anything left over. Never raises."""
+        self.log("Stopping cameras before the update.")
+        try:
+            self.stop_many(self.cameras())
+        except Exception as error:
+            self.log(f"Stopping cameras for the update: {error}")
+        for cleanup in (camera.kill_orphan_capture_helpers, camera.kill_orphan_encoders):
+            try:
+                cleanup(self.log)
+            except Exception:
+                pass
+
     def _install_update_worker(self, result):
         work_dir = None
         try:
@@ -1172,6 +1194,7 @@ class Controller:
             log_path = os.path.join(log_dir, "update-helper.log")
             ppid = os.getppid()
             if platform_compat.is_windows():
+                self.stop_for_update()
                 updater.launch_windows_installer(staged, ppid if ppid > 1 else os.getpid(), log_path)
                 work_dir = None   # the installer reads the staged copy; Windows temp cleanup removes it later
             else:
@@ -1186,6 +1209,7 @@ class Controller:
                     self.log(f"Update {version} not installed: {reason}")
                     return
                 work_dir = None   # the helper owns (and cleans up) its files from here
+                self.stop_for_update()
             self._set_download(state="restarting", message="Installing & restarting\u2026")
             with self.update_state_lock:
                 snapshot = dict(self.update_download)
@@ -1384,6 +1408,10 @@ class Controller:
                 pass
             camera.kill_orphan_profile_chrome(self.log)
             camera.kill_orphan_capture_helpers(self.log)
+            try:
+                camera.kill_orphan_encoders(self.log)
+            except Exception:
+                pass
             self._close_log()
 
     def state_pump(self, stop_event):
@@ -1820,6 +1848,26 @@ def lan_host_ok(host, allowed_hosts=()):
     return name == "localhost" or "." not in name or name.endswith(LOCAL_SUFFIXES)
 
 
+def claim_instance(controller, wait=20.0, lock_factory=None):
+    """Take the single-instance lock (waiting for a previous run that is still shutting down, e.g. right after
+    Update Now), then end anything an earlier run left holding camera ports. Without the lock, cameras stay off."""
+    path = os.path.join(app_core.support_dir(), "instance.lock")
+    instance = (lock_factory or process_guard.InstanceLock)(path)
+    if not instance.acquire(wait=wait):
+        holder = instance.holder_pid()
+        controller.instance_block = ("Another Browser2ONVIF is already running"
+                                     + (f" (PID {holder})" if holder else "")
+                                     + ", so cameras were not started here. Quit the other copy, then reopen this one.")
+        controller.log(controller.instance_block)
+        return instance
+    for cleanup in (camera.kill_stale_engines, camera.kill_orphan_encoders):
+        try:
+            cleanup(controller.log)
+        except Exception as error:   # cleanup trouble must never stop the app
+            controller.log(f"Cleanup of an earlier run failed: {error}")
+    return instance
+
+
 def _shutdown(controller, httpd):
     try:
         controller.close()
@@ -1907,6 +1955,8 @@ def main(argv=None):
         _watch_parent(controller, httpd, os.getppid())
 
     atexit.register(controller.close)
+    instance = claim_instance(controller)
+    atexit.register(instance.release)
     if not headless:
         print(json.dumps({"port": port, "token": token}), flush=True)   # handshake for the macOS / Windows shell
 

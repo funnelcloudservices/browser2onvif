@@ -25,6 +25,7 @@ import netutil
 import onvif_server
 import overlays
 import platform_compat
+import process_guard
 import rtsp_server
 
 WIDTH = 1280
@@ -609,7 +610,16 @@ class CameraRuntime:
 
     def start(self, discovery, advertised_ip, owns_alias, iface):
         if self._thread and self._thread.is_alive():
-            return
+            if not self._stop.is_set():
+                return   # already running
+            # The previous run is still shutting down; clearing _stop now would revive it next to the new one
+            # (two runs, one set of ports: "Address already in use"). Give it time to finish first.
+            self._thread.join(timeout=10)
+            if self._thread.is_alive():
+                self.state = "error"
+                self.detail = f"{self.name} is still stopping; press Start again in a few seconds."
+                self.log(self.detail)
+                return
         self._stop.clear()
         self.owns_alias = owns_alias
         self.alias_iface = iface
@@ -619,12 +629,19 @@ class CameraRuntime:
         self._thread = threading.Thread(target=self._run, args=(discovery,), name=f"cam-{self.name}", daemon=True)
         self._thread.start()
 
+    def is_alive(self):
+        """True while a run's thread exists (also in the "error" state, where capture keeps retrying)."""
+        return bool(self._thread is not None and self._thread.is_alive())
+
     def stop(self, discovery, release_alias=True):
         self._stop.set()
         self._shutdown_processes()
         if self._thread is not None:
             self._thread.join(timeout=5)
-            self._thread = None
+            if self._thread.is_alive():   # keep it: start() waits for it instead of running a second copy
+                self.log(f"{self.name} is taking a while to stop.")
+            else:
+                self._thread = None
         if release_alias:
             self._release_alias()
         else:
@@ -676,9 +693,10 @@ class CameraRuntime:
             self.rtsp = rtsp_server.RtspServer(self.rtsp_port, self.advertised_ip, self.log)
             self.rtsp.fps = self.fps
             self.rtsp.level_idc = self.level_idc
-            self.rtsp.start()
+            self.rtsp.should_stop = self._stop.is_set
+            self._listen(self.rtsp.start, self.rtsp_port)
             self.onvif = onvif_server.OnvifServer(self, self.log)
-            self.onvif.start()
+            self._listen(lambda: self.onvif.start(should_stop=self._stop.is_set), self.onvif_port)
             discovery.add(self)
             self.log(f"{self.name}: ONVIF {self.device_xaddr}")
             self.log(f"{self.name}: RTSP {self.rtsp_url}")
@@ -729,6 +747,16 @@ class CameraRuntime:
             if self.state != "error":
                 self.state = "stopped"
                 self.detail = "Stopped"
+
+    def _listen(self, start, port):
+        """Bind one of this camera's servers (they retry briefly themselves). If the port stays taken, name the holder."""
+        try:
+            start()
+        except OSError as error:
+            if not process_guard.is_addr_in_use(error):
+                raise
+            holder = process_guard.port_holder(port, self.advertised_ip)
+            raise RuntimeError(process_guard.address_in_use_message(port, self.advertised_ip, holder)) from error
 
     def _cdp_call(self, method, params=None, timeout=2):
         return self._cdp_wait(self._cdp.send(method, params), timeout)
@@ -1563,3 +1591,32 @@ def kill_orphan_capture_helpers(log=None):
         if log:
             log(f"Ending {len(pids)} leftover screen capture helper(s).")
         _terminate_pids(sorted(pids))
+
+
+def kill_orphan_encoders(log=None):
+    """End ffmpeg encoders left by an earlier run (its engine crashed, was killed, or was replaced by an update).
+    Matched by our encoder's exact pipe arguments, so a user's own ffmpeg jobs are never touched."""
+    rows = process_guard.list_processes()
+    engines = [pid for pid, _ppid, command in rows if process_guard.is_engine_command(command)]
+    pids = process_guard.find_orphan_encoders(rows, os.getpid(), engines + [os.getpid()])
+    if pids:
+        if log:
+            log(f"Ending {len(pids)} leftover ffmpeg encoder(s) from an earlier run (PID {', '.join(map(str, pids))}).")
+        _terminate_pids(pids)
+    return pids
+
+
+def kill_stale_engines(log=None):
+    """End other Browser2ONVIF engines (an old version that survived Update Now, or one whose window died).
+    Call only while holding the instance lock. They are asked to quit (SIGTERM cleans up) before being killed."""
+    pids = process_guard.find_stale_engines(process_guard.list_processes())
+    if pids:
+        if log:
+            log(f"Ending {len(pids)} leftover Browser2ONVIF engine(s) from an earlier run (PID {', '.join(map(str, pids))}).")
+        if platform_compat.is_windows():
+            import platform_win
+            for pid in pids:
+                platform_win.kill_tree(pid)
+        else:
+            _terminate_pids(pids)
+    return pids
