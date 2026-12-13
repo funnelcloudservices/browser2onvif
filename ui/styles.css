@@ -590,6 +590,21 @@ input::placeholder { color: var(--text-3); }
 .live-note[hidden] { display: none; }
 .modal-card.live-edit .cap-list, .modal-card.live-edit .source-switch { pointer-events: none; opacity: 0.55; }
 .res-badge { font-variant-numeric: tabular-nums; }
+/* Auto-refresh: per-camera crash / frozen-picture / timer reloads */
+.auto-refresh-section { margin-top: 14px; }
+.auto-refresh-section > .setting-desc { margin-bottom: 6px; }
+.ar-toggles { margin-top: 6px; }
+.ar-row { display: flex; align-items: center; gap: 14px; border-bottom: 1px solid var(--border); }
+.ar-row:last-child { border-bottom: 0; }
+.ar-row .setting { flex: 1; border-bottom: 0; }
+.ar-minutes { display: flex; align-items: center; gap: 6px; flex: none; color: var(--text-3); font-size: 12px; }
+.ar-minutes input[type="number"] {
+  width: 72px; height: 32px; padding: 0 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong);
+  background: var(--surface-2); color: var(--text); font: inherit; outline: none; font-variant-numeric: tabular-nums;
+}
+.ar-minutes input[type="number"]:disabled { opacity: 0.5; }
+.card-refresh { font-size: 11.5px; color: var(--text-3); }
+.card-refresh[hidden] { display: none; }
 .src-badge { background: var(--surface-3); color: var(--text-2); border-color: var(--border); gap: 5px; }
 .src-badge::before { content: ""; width: 6px; height: 6px; border-radius: 2px; background: currentColor; opacity: 0.8; }
 .src-badge.src-webpage { color: #38bdf8; background: rgba(56, 189, 248, 0.1); border-color: rgba(56, 189, 248, 0.25); }

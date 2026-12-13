@@ -391,7 +391,7 @@
             <input id="camHeight" type="number" inputmode="numeric" min="240" max="2160" step="2" placeholder="1080"></label>
         </div>
         <div id="camStreamHint" class="hint stream-hint">Fit keeps the picture's shape and adds black bars; Stretch fills the whole frame. Higher resolutions and frame rates use more CPU and network bandwidth.</div>
-        <div id="camLiveNote" class="hint stream-hint live-note" hidden>This camera is running. Only resolution, frame rate, fit and overlays can be changed now; saving restarts the camera.</div>
+        <div id="camLiveNote" class="hint stream-hint live-note" hidden>This camera is running. Only resolution, frame rate, fit, overlays and auto-refresh can be changed now. Auto-refresh changes apply at once; the others restart the camera.</div>
       </div>
       <div class="toggles">
         <label class="setting compact webpage-only">
@@ -406,6 +406,30 @@
           <div><div class="setting-title">Dedicated IP address</div><div class="setting-desc">Give this camera its own address in .200&ndash;.230.</div></div>
           <span class="switch"><input id="camDedicated" type="checkbox" checked><span class="slider"></span></span>
         </label>
+      </div>
+      <div class="auto-refresh-section webpage-only" id="autoRefreshSection">
+        <div class="setting-title">Auto-refresh</div>
+        <div class="setting-desc">Reload the page by itself when it stops updating. The stream keeps running and shows its last picture meanwhile.</div>
+        <div class="toggles ar-toggles">
+          <label class="setting compact">
+            <div><div class="setting-title">Recover from crashes and hangs</div><div class="setting-desc">Reload when the page crashes (Aw, Snap) or stops responding, and reopen the browser if it closed. Retries back off (10 s, 30 s, 1 min, then every 5 min).</div></div>
+            <span class="switch"><input id="camArCrash" type="checkbox" checked><span class="slider"></span></span>
+          </label>
+          <div class="ar-row">
+            <label class="setting compact">
+              <div><div class="setting-title">Reload when the picture freezes</div><div class="setting-desc">Reload if the page itself has not changed for this long. Off by default: some pages barely move on purpose.</div></div>
+              <span class="switch"><input id="camArFrozen" type="checkbox"><span class="slider"></span></span>
+            </label>
+            <label class="ar-minutes"><input id="camArFrozenMin" type="number" inputmode="numeric" min="1" max="1440" step="1" value="10" aria-label="Minutes without change"> <span>min</span></label>
+          </div>
+          <div class="ar-row">
+            <label class="setting compact">
+              <div><div class="setting-title">Reload on a timer</div><div class="setting-desc">Reload the page every so often, whatever it is doing.</div></div>
+              <span class="switch"><input id="camArTimed" type="checkbox"><span class="slider"></span></span>
+            </label>
+            <label class="ar-minutes"><input id="camArTimedMin" type="number" inputmode="numeric" min="1" max="1440" step="1" value="60" aria-label="Minutes between reloads"> <span>min</span></label>
+          </div>
+        </div>
       </div>
       <div class="overlay-section" id="overlaySection">
         <div class="ov-head">

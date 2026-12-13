@@ -284,6 +284,8 @@
     }
 
     const detail = el('div', 'card-detail');
+    const refreshNote = el('div', 'card-refresh');
+    refreshNote.hidden = true;
 
     const actions = el('div', 'card-actions');
     const toggle = el('button', 'btn btn-success toggle-btn');
@@ -302,9 +304,48 @@
     remove.addEventListener('click', () => cameraActions(current()).remove());
     actions.append(toggle, restart, edit, adopt, remove);
 
-    body.append(head, meta, page, urls, detail, actions);
+    body.append(head, meta, page, urls, detail, refreshNote, actions);
     card.append(preview, body);
     return card;
+  }
+
+  // "3:42 PM" today, "Dec 12, 3:42 PM" on another day (the server sends epoch seconds).
+  function formatRefreshTime(seconds) {
+    if (!seconds) return '';
+    const when = new Date(seconds * 1000);
+    const time = when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return when.toDateString() === new Date().toDateString()
+      ? time : when.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + time;
+  }
+
+  function fillAutoRefresh(cam) {
+    const ar = (cam && cam.auto_refresh) || {};
+    $('#camArCrash').checked = ar.auto_refresh_crash !== false;
+    $('#camArFrozen').checked = !!ar.auto_refresh_frozen;
+    $('#camArFrozenMin').value = ar.auto_refresh_frozen_minutes || 10;
+    $('#camArTimed').checked = !!ar.auto_refresh_timed;
+    $('#camArTimedMin').value = ar.auto_refresh_timed_minutes || 60;
+    syncAutoRefresh();
+  }
+
+  function syncAutoRefresh() {
+    $('#camArFrozenMin').disabled = !$('#camArFrozen').checked;
+    $('#camArTimedMin').disabled = !$('#camArTimed').checked;
+  }
+
+  function autoRefreshBody() {
+    const minutes = (sel, label) => {
+      const value = Number($(sel).value);
+      if (!Number.isInteger(value) || value < 1 || value > 1440) throw new Error(label + ' minutes must be a whole number from 1 to 1440.');
+      return value;
+    };
+    return {
+      auto_refresh_crash: $('#camArCrash').checked,
+      auto_refresh_frozen: $('#camArFrozen').checked,
+      auto_refresh_frozen_minutes: minutes('#camArFrozenMin', 'Frozen-picture'),
+      auto_refresh_timed: $('#camArTimed').checked,
+      auto_refresh_timed_minutes: minutes('#camArTimedMin', 'Timed-refresh'),
+    };
   }
 
   function updateCard(card, cam) {
@@ -339,6 +380,13 @@
     const showDetail = cam.state === 'error' && cam.detail;
     detail.textContent = showDetail ? cam.detail : '';
     detail.hidden = !showDetail;
+    const refreshNote = $('.card-refresh', card);
+    const ar = cam.auto_refresh;
+    if (ar && ar.count > 0) {
+      refreshNote.textContent = 'Auto-refreshed ' + ar.count + (ar.count === 1 ? ' time' : ' times') +
+        ' · last ' + formatRefreshTime(ar.last_at) + ' (' + ar.last_reason + ')';
+    }
+    refreshNote.hidden = !(ar && ar.count > 0);
     const toggle = $('.toggle-btn', card);
     toggle.textContent = isActive(cam) ? 'Stop' : 'Start';
     toggle.classList.toggle('btn-success', !isActive(cam));   // green Start while stopped
@@ -1303,6 +1351,8 @@
     $('#ovFile').addEventListener('change', uploadOvAsset);
     window.addEventListener('resize', renderOvPreview);
     $('#ovFrameRefresh').addEventListener('click', loadOvFrame);
+    $('#camArFrozen').addEventListener('change', syncAutoRefresh);
+    $('#camArTimed').addEventListener('change', syncAutoRefresh);
     $('#camFit').addEventListener('change', () => { if (ovFrameCam) showOvFrame(!$('#ovFrame').hidden); });
     ['#camRes', '#camWidth', '#camHeight'].forEach((sel) => $(sel).addEventListener('input', renderOvPreview));
     $('#camRes').addEventListener('change', renderOvPreview);
@@ -1317,6 +1367,7 @@
     $('#camHeadless').checked = cam ? !!cam.headless : false;
     $('#camViewOnly').checked = cam ? !!cam.view_only : false;
     $('#camDedicated').checked = cam ? !!cam.dedicated_ip : true;
+    fillAutoRefresh(cam);
     const kind = (cam && cam.source_type) || 'webpage';
     fillStreamControls();
     picker.fpsKind = kind === 'webpage' ? 'webpage' : 'screen';
@@ -1357,7 +1408,7 @@
     const name = $('#camName').value.trim();
     const dedicated = $('#camDedicated').checked;
     if (kind === 'webpage') {
-      const body = Object.assign({ name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated, overlays: overlayBody() }, streamBody());
+      const body = Object.assign({ name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated, overlays: overlayBody() }, autoRefreshBody(), streamBody());
       if (!body.name || !body.url) throw new Error('Name and webpage are both required.');
       return body;
     }

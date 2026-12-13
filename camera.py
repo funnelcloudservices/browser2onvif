@@ -19,6 +19,7 @@ import time
 import urllib.parse
 import zlib
 
+import auto_refresh
 import camera_windows
 import cdp
 import netutil
@@ -529,6 +530,11 @@ def chrome_platform_args():
     return args
 
 
+class BrowserGone(RuntimeError):
+    """The page's browser is gone (process quit, DevTools connection closed, tab closed). With crash recovery on,
+    the capture loop relaunches just the browser and the stream keeps serving its last frame meanwhile."""
+
+
 class CameraRuntime:
     def __init__(self, spec, log):
         self.spec = spec
@@ -595,6 +601,11 @@ class CameraRuntime:
         self.overlays = overlays.OverlayCompositor.from_spec(spec, log=self.log)   # an edited overlay set applies on restart
         self._viewport = (self.width, self.height)
         self.name = spec.get("name", getattr(self, "name", ""))
+        settings = auto_refresh.settings_from_spec(spec)   # defaults for entries saved before auto-refresh existed
+        if self.__dict__.get("_watchdog") is None:
+            self._watchdog = auto_refresh.Watchdog(settings)
+        else:
+            self._watchdog.configure(settings)   # keeps the refresh count across restarts
         if self.source_type == "webpage":
             try:
                 self.url = validate_page_url(spec.get("url", ""))
@@ -607,6 +618,26 @@ class CameraRuntime:
         headed = self.source_type == "webpage" and not (spec.get("headless") or chrome_forced_headless())
         self._follows_window = headed
         self._needs_scale = self.source_type != "webpage" or headed
+
+    @property
+    def watchdog(self):
+        """This camera's auto-refresh watchdog (created from the saved entry on first use)."""
+        if self.__dict__.get("_watchdog") is None:
+            self._watchdog = auto_refresh.Watchdog(auto_refresh.settings_from_spec(getattr(self, "spec", None)))
+        return self._watchdog
+
+    def apply_auto_refresh(self, spec):
+        """Take edited auto-refresh settings on a running camera without restarting it."""
+        self.spec = spec
+        self.watchdog.configure(auto_refresh.settings_from_spec(spec))
+        self.log(f"{self.name}: auto-refresh settings updated ({auto_refresh.describe(self.watchdog.settings)}).")
+
+    def auto_refresh_info(self):
+        """Settings plus what the watchdog has done so far (shown on the camera card)."""
+        info = dict(self.watchdog.settings)
+        info.update(self.watchdog.status())
+        info["supported"] = self.source_type == "webpage"
+        return info
 
     def start(self, discovery, advertised_ip, owns_alias, iface):
         if self._thread and self._thread.is_alive():
@@ -769,11 +800,25 @@ class CameraRuntime:
             message = self._cdp.recv_json()
             if not message:
                 continue
-            if message.get("method") == "Page.javascriptDialogOpening":
+            method = message.get("method")
+            if method == "Page.javascriptDialogOpening":
                 self._dismiss_dialog(message.get("params") or {})
+            elif method == "Inspector.targetCrashed":
+                self._note_page_crash()
+            elif method == "Inspector.detached":
+                reason = str((message.get("params") or {}).get("reason") or "")
+                if reason == "target_closed":
+                    raise BrowserGone("The page's tab was closed.")
+                if "gone" in reason.lower() or "crash" in reason.lower():
+                    self._note_page_crash()
             elif message.get("id") in wanted:
                 return message
         return None
+
+    def _note_page_crash(self):
+        if not self.watchdog.crash_flag:
+            self.log(f"{self.name}: the page's renderer crashed (Aw, Snap).")
+        self.watchdog.note_crash()
 
     def _dismiss_dialog(self, params):
         """alert() / confirm() / prompt() / beforeunload stop the page from drawing, so Chrome never answers
@@ -794,9 +839,16 @@ class CameraRuntime:
         self._ffmpeg = self._start_ffmpeg(binary)
         threading.Thread(target=self._read_h264, name=f"h264-{self.name}", daemon=True).start()
         threading.Thread(target=self._read_ffmpeg_log, name=f"fflog-{self.name}", daemon=True).start()
+        self._browser_path = browser
+        self._launch_browser(browser)
+
+    def _launch_browser(self, browser):
+        """Start the page's browser, attach over DevTools and load the page. Also the in-place relaunch after a crash
+        (ffmpeg and the RTSP / ONVIF servers keep running); the window comes back where camera_windows saved it."""
         self._chrome = self._start_chrome(browser)
         self._cdp = cdp.CdpSocket(cdp.page_websocket(self.cdp_port))
         self._cdp.send("Page.enable")
+        self._cdp.send("Inspector.enable")   # Inspector.targetCrashed: the renderer died ("Aw, Snap")
         headless = bool(self.spec.get("headless") or chrome_forced_headless())
         if headless:
             # The page has not loaded yet (Chrome started on about:blank): no-op its dialogs, then open it.
@@ -817,6 +869,7 @@ class CameraRuntime:
         if self._follows_window:
             self._prepare_window()
         self._apply_viewport(*self._viewport, wait=True)
+        self.watchdog.mark_started(time.monotonic())
 
     # ---- visible Chrome window: exact viewport + follow the user's resizing ----
     def _apply_viewport(self, width, height, wait=False):
@@ -1059,6 +1112,101 @@ class CameraRuntime:
     def _capture_loop(self):
         if self.source_type != "webpage":
             return self._screen_loop()
+        while not self._stop.is_set():
+            try:
+                return self._webpage_loop()
+            except (BrowserGone, cdp.CdpError, OSError) as error:
+                if self._stop.is_set():
+                    return
+                if not self.watchdog.settings.get("auto_refresh_crash") or not getattr(self, "_browser_path", None):
+                    raise   # crash recovery is off: the run loop restarts the whole capture, as it always did
+                self._recover_browser(str(error) or type(error).__name__)
+
+    def _hold_last_frame(self, seconds):
+        """Keep the stream alive on its last picture (overlays, clock included) while the browser is away."""
+        end = time.monotonic() + seconds
+        period = 1.0 / max(1, self.fps)
+        while not self._stop.is_set() and time.monotonic() < end:
+            self._check_encoder()
+            if self.latest_jpeg:
+                self._write_frame(self._overlay_frame(self.latest_jpeg))
+            self._stop.wait(period)
+
+    def _shutdown_browser(self):
+        memory = getattr(self, "_window_memory", None)
+        if memory is not None:
+            memory.flush()   # keep the window frame the user left it in for the relaunch
+        if self._cdp is not None:
+            self._cdp.close()
+            self._cdp = None
+        _kill_group(self._chrome)
+        self._chrome = None
+
+    def _recover_browser(self, why):
+        """Relaunch only the browser (never ffmpeg or the servers). Attempts follow the back-off schedule
+        (now, +10 s, +30 s, +60 s, then every 5 minutes) so a browser that keeps dying never spins."""
+        wd = self.watchdog
+        saved = (self.state, self.detail)
+        self.state, self.detail = "error", f"Browser closed ({why}); relaunching it"
+        while not self._stop.is_set():
+            now = time.monotonic()
+            if not wd.backoff.ready(now):
+                self._hold_last_frame(min(1.0, max(0.05, wd.backoff.next_allowed - now)))
+                continue
+            delay = wd.record_attempt(now)
+            self.log(f"{self.name}: auto-refresh: browser gone ({why}). Relaunching it "
+                     f"(attempt {wd.backoff.attempts}; the next try, if needed, is {int(delay)}s away).")
+            try:
+                self._shutdown_browser()
+                self._launch_browser(self._browser_path)
+            except Exception as error:  # noqa: BLE001 - any launch failure just waits for the next attempt
+                if self._stop.is_set():
+                    return
+                self.log(f"{self.name}: the browser did not come back: {error}")
+                self._shutdown_browser()
+                continue
+            wd.mark_reloaded(f"browser relaunched ({why})", time.monotonic())
+            self.state, self.detail = saved
+            self.log(f"{self.name}: browser is back; the picture will resume.")
+            return
+
+    def _watch_frame(self, now):
+        """A fresh screenshot arrived. Sampled for the frozen-picture check from latest_jpeg, which is the page BEFORE
+        overlays are drawn (the clock overlay would always look like movement)."""
+        self.watchdog.note_frame(now)
+        if self.watchdog.want_sample(now):
+            self.watchdog.note_sample(auto_refresh.frame_signature(self.latest_jpeg), now)
+
+    def _auto_refresh(self, decision):
+        """Act on the watchdog's verdict: probe a silent page, then reload it (or relaunch the browser if it
+        will not answer a reload). Reloads never touch ffmpeg or the servers, so the stream keeps its last frame."""
+        reason, kind = decision
+        wd = self.watchdog
+        now = time.monotonic()
+        if kind == "probe":
+            reply = self._cdp_call("Runtime.evaluate", {"expression": "1+1", "returnByValue": True}, timeout=5)
+            if reply is not None and "error" not in reply:
+                wd.note_probe(now)   # the page answers; frames stall for another reason: look again in a while
+                return
+            reason = auto_refresh.REASON_HUNG
+        suffix = ""
+        if reason in (auto_refresh.REASON_CRASH, auto_refresh.REASON_HUNG, auto_refresh.REASON_NO_PICTURE):
+            delay = wd.record_attempt(now)
+            suffix = f" (if it keeps failing, the next automatic retry waits {int(delay)}s or longer)"
+        self.log(f"{self.name}: auto-refresh: {reason}. Reloading the page{suffix}.")
+        self._reload_page()
+        wd.mark_reloaded(reason, time.monotonic())
+
+    def _reload_page(self):
+        for method, params in (("Page.reload", {"ignoreCache": True}), ("Page.navigate", {"url": self.url})):
+            reply = self._cdp_call(method, params, timeout=5)
+            if reply is not None and "error" not in reply:
+                break
+        else:
+            raise BrowserGone("The page did not answer a reload.")
+        self._apply_viewport(*self._viewport)
+
+    def _webpage_loop(self):
         # Screencast reads the page while Chrome is still drawing it, which
         # flashes green bars across the window. A finished screenshot does not.
         period = 1.0 / self.fps
@@ -1072,7 +1220,7 @@ class CameraRuntime:
         window_asked = 0.0
         while not self._stop.is_set():
             if self._chrome and self._chrome.poll() is not None:
-                raise RuntimeError("Chrome quit.")
+                raise BrowserGone("Chrome quit.")
             self._check_encoder()
             now = time.monotonic()
             if pending and now - pending_since > SCREENSHOT_STALE_AFTER:
@@ -1116,11 +1264,20 @@ class CameraRuntime:
                     self._needs_scale = True
                     self.latest_jpeg = b""
                     raise RuntimeError("Page size differs from the stream size; restarting the encoder with scaling.")
+                # A fresh screenshot arrived. The frozen-picture check looks at it BEFORE overlays are drawn
+                # (the clock overlay would always look like movement), and only fresh frames count: a stalled
+                # or errored camera never reads as "frozen".
+                self._watch_frame(time.monotonic())
             if self.latest_jpeg:
                 self.frames += 1
                 if self.frames == 1:
                     self.log(f"{self.name}: receiving the page.")
                 self._write_frame(self._overlay_frame(self.latest_jpeg))
+            decision = self.watchdog.evaluate(time.monotonic()) if getattr(self, "state", "running") == "running" else None
+            if decision:
+                self._auto_refresh(decision)
+                pending.clear()   # the reload / probe may have swallowed replies to screenshot requests in flight
+                pending_since = 0.0
             next_tick += period
             delay = next_tick - time.monotonic()
             if delay > 0:

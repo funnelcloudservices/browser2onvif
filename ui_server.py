@@ -52,6 +52,7 @@ import netutil  # noqa: E402
 import nvr_integrations  # noqa: E402
 import onvif_credentials  # noqa: E402
 import overlays  # noqa: E402
+import auto_refresh  # noqa: E402
 import platform_compat  # noqa: E402
 import ui_state  # noqa: E402
 import unifi  # noqa: E402
@@ -176,6 +177,15 @@ def source_target(spec):
         title = spec.get("window_title") or ""
         return f"{app} \u2014 {title}" if title else app
     return spec.get("url", "")
+
+
+def auto_refresh_info(spec, runtime):
+    """Auto-refresh settings (defaults for entries saved before it existed) plus what the camera has done so far."""
+    getter = getattr(runtime, "auto_refresh_info", None)
+    if getter:
+        return getter()
+    return dict(auto_refresh.settings_from_spec(spec), count=0, last_reason="", last_at=None,
+                supported=camera.source_type(spec) == "webpage")
 
 
 class Controller:
@@ -311,6 +321,7 @@ class Controller:
                 "view_only": bool(spec.get("view_only")),
                 "dedicated_ip": bool(spec.get("dedicated_ip", True)),
                 "overlays": overlays.normalize_overlays(spec.get("overlays")),
+                "auto_refresh": auto_refresh_info(spec, runtime),
                 "mode": f"{camera.screen_fps(spec)} fps" if screen else app_core.mode_text(spec),
                 "resolution": "{}\u00d7{} @ {} fps".format(*camera.stream_size(spec), camera.stream_fps(spec)),
                 "state": state,
@@ -377,6 +388,7 @@ class Controller:
             "view_only": bool(body.get("view_only", False)),
             "dedicated_ip": bool(body.get("dedicated_ip", True)),
         }
+        spec.update(auto_refresh.clean_settings(body))   # only keys the form sent; older entries stay as they were
         Controller.add_stream_settings(spec, body, "webpage")
         return Controller.add_overlays(spec, body)
 
@@ -525,14 +537,17 @@ class Controller:
                 updated["assigned_ip"] = spec["assigned_ip"]   # keep the pinned address across edits
             if live and not self.stream_only_change(spec, updated):
                 raise RuntimeError("Stop this camera before changing its source, name or network settings. "
-                                   "Resolution, frame rate, fit and overlays can be changed while it runs.")
+                                   "Resolution, frame rate, fit, overlays and auto-refresh can be changed while it runs.")
+            auto_only = live and self.auto_refresh_only_change(spec, updated)
             cameras = self.config["cameras"]
             for index, item in enumerate(cameras):
                 if item["id"] == camera_id:
                     cameras[index] = updated
             self.save()
         self.log(f"Saved {updated['name']}.")
-        if live:
+        if live and auto_only:
+            runtime.apply_auto_refresh(updated)   # auto-refresh settings need no restart: the stream is not touched
+        elif live:
             # Resolution / frame rate / fit apply on a clean restart of just this camera (same address and ports).
             self.background(self.restart, updated, name=f"restart-{updated['name']}")
         return updated
@@ -567,7 +582,13 @@ class Controller:
         overlays.delete_asset(name)
         self.log("Deleted an overlay image.")
 
-    STREAM_KEYS = ("width", "height", "fps", "fit", "overlays")
+    STREAM_KEYS = ("width", "height", "fps", "fit", "overlays") + auto_refresh.KEYS
+
+    @staticmethod
+    def auto_refresh_only_change(old, new):
+        """True when the two entries differ only in auto-refresh settings (applied in place on a live camera)."""
+        keys = (set(old) | set(new)) - set(auto_refresh.KEYS)
+        return all(old.get(key) == new.get(key) for key in keys)
 
     @staticmethod
     def stream_only_change(old, new):

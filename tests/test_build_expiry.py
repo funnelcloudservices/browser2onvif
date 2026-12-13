@@ -505,7 +505,7 @@ def make_build_root(base):
     for f in ("app_core.py", "browser2onvif.py", "camera.py", "cdp.py", "discovery.py", "netutil.py", "onvif_server.py", "rtsp_server.py",
               "ui_server.py", "unifi.py", "nvr_integrations.py", "onvif_credentials.py", "updater.py", "build_expiry.py",
               "platform_compat.py", "platform_win.py", "diagnostics.py", "overlays.py", "ui_state.py", "window_state.py", "camera_windows.py",
-              "process_guard.py"):
+              "process_guard.py", "auto_refresh.py"):
         shutil.copy(os.path.join(ROOT, f), root)
     shutil.copytree(os.path.join(ROOT, "ui"), os.path.join(root, "ui"))
     for f in ("main.m", "screen_capture.m"):
