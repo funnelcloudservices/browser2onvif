@@ -128,6 +128,17 @@ their `cameras.json` entry is unchanged. **Audio gain** (-20 to +20 dB) boosts o
 - If audio capture fails, the video keeps streaming; the camera card shows an amber **Audio** badge with the reason
   and the log says why. Audio retries on its own.
 
+**Quick setup and check:**
+
+1. In Browser2ONVIF, edit the camera, turn on **Include audio** and save. The camera card shows a purple **Audio**
+   badge, and the log says `audio is streaming (AAC 48 kHz)`.
+2. In UniFi Protect, open the camera's settings, set **Stream Compatibility Mode** to **Improved** and turn on its
+   audio. If the audio toggle isn't there, remove the camera from Protect and adopt it again.
+3. Check live view with sound, then play back a recording, and watch for a few minutes that the sound stays in step
+   with the picture.
+4. Only that camera's page should be heard. Sound from another camera or your own Chrome windows should not come
+   through.
+
 ## Requirements
 
 - macOS 12.3+ (Apple Silicon `arm64`) — ScreenCaptureKit window/display capture requires macOS 12.3+
