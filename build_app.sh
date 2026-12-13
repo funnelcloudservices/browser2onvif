@@ -87,7 +87,7 @@ NUMERIC_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[3]:-0}.${BASH_REMATCH[5]:-0}"
 # END version-stamp
 
 # The Python files that ship inside the app (explicit on purpose: nothing else is copied in).
-PY_FILES=(app_core.py browser2onvif.py camera.py cdp.py discovery.py netutil.py onvif_server.py rtsp_server.py ui_server.py unifi.py nvr_integrations.py onvif_credentials.py updater.py build_expiry.py platform_compat.py platform_win.py diagnostics.py overlays.py)
+PY_FILES=(app_core.py browser2onvif.py camera.py cdp.py discovery.py netutil.py onvif_server.py rtsp_server.py ui_server.py unifi.py nvr_integrations.py onvif_credentials.py updater.py build_expiry.py platform_compat.py platform_win.py diagnostics.py overlays.py ui_state.py window_state.py)
 
 # Refuse to delete anything that is not an app bundle named Browser2ONVIF.app.
 safe_app_path() {

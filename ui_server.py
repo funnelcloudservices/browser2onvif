@@ -52,6 +52,7 @@ import nvr_integrations  # noqa: E402
 import onvif_credentials  # noqa: E402
 import overlays  # noqa: E402
 import platform_compat  # noqa: E402
+import ui_state  # noqa: E402
 import unifi  # noqa: E402
 import updater  # noqa: E402
 
@@ -1480,6 +1481,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._events()
         if path == "/api/capture/sources":
             return self._json(200, ctl.capture_sources())
+        if path == "/api/ui-state":   # remembered open-screen settings (view, tabs, theme...); never 500s
+            return self._json(200, ui_state.load(app_core.support_dir()))
         if path == "/api/nvr/blueiris/config":
             return self._json(200, ctl.blueiris_config())
         if path == "/api/settings/onvif-credentials":
@@ -1619,6 +1622,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/cameras/stop-all":
             ctl.background(ctl.stop_many, ctl.cameras(), name="stop-all")
             return self._json(200, {"ok": True})
+        if path == "/api/ui-state":
+            return self._json(200, ui_state.save(app_core.support_dir(), body))
         if path == "/api/settings":
             ctl.update_settings(body)
             return self._json(200, ctl.state()["settings"])
@@ -1675,6 +1680,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(404, "Not found.")
 
     def _put(self, path, body):
+        if path == "/api/ui-state":   # partial merge patch; unknown keys / bad values are dropped, null forgets a key
+            return self._json(200, ui_state.save(app_core.support_dir(), body))
         match = CAMERA_PATH.match(path)
         if match and not match.group(2):
             return self._json(200, self.controller.update_camera(match.group(1), body))

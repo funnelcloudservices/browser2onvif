@@ -15,6 +15,7 @@ import camera
 import discovery
 import netutil
 import unifi
+import window_state
 
 CONFIG_NAME = "cameras.json"
 
@@ -25,6 +26,7 @@ class App:
         self.root.title("Browser2ONVIF")
         self.root.geometry("900x700")
         self.root.minsize(760, 560)
+        self._restore_window()
         self.events = queue.Queue()
         self.discovery = discovery.Discovery(self.log)
         self.runtimes = {}
@@ -446,7 +448,51 @@ class App:
         else:
             self.log(f"Saved the login item at {path}. Load it from System Settings if it does not start.")
 
+    # ---- remembered window placement (shared window_state.json, "tk" section; same clamping as the other shells) ----
+    def _restore_window(self):
+        self._win_normal, self._win_timer = None, None
+        try:
+            saved = window_state.load(os.path.dirname(_config_path()), key="tk")
+            if saved:
+                monitors = [(self.root.winfo_vrootx(), self.root.winfo_vrooty(),
+                             self.root.winfo_vrootx() + self.root.winfo_vrootwidth(),
+                             self.root.winfo_vrooty() + self.root.winfo_vrootheight())]
+                rect = window_state.clamp_rect(saved, monitors, min_size=(760, 560), default_size=(900, 700))
+                self.root.geometry("%dx%d%+d%+d" % (rect["width"], rect["height"], rect["x"], rect["y"]))
+                self._win_normal = rect
+                if saved.get("maximized"):
+                    self.root.after(100, lambda: self._try_zoom())
+        except Exception:
+            pass   # window memory is a convenience; never block startup
+        self.root.bind("<Configure>", self._on_configure, add="+")
+
+    def _try_zoom(self):
+        try:
+            self.root.state("zoomed")
+        except tk.TclError:
+            pass
+
+    def _on_configure(self, event):
+        if event.widget is not self.root:
+            return
+        if self._win_timer:
+            self.root.after_cancel(self._win_timer)
+        self._win_timer = self.root.after(500, self._save_window)   # debounced: dragging fires continuously
+
+    def _save_window(self):
+        self._win_timer = None
+        try:
+            zoomed = self.root.state() == "zoomed"
+            if not zoomed:
+                self._win_normal = {"x": self.root.winfo_x(), "y": self.root.winfo_y(),
+                                    "width": self.root.winfo_width(), "height": self.root.winfo_height()}
+            if self._win_normal:
+                window_state.save(os.path.dirname(_config_path()), self._win_normal, maximized=zoomed, key="tk")
+        except Exception:
+            pass
+
     def _close(self):
+        self._save_window()
         self._stop_many(list(self.config.get("cameras", [])))
         self.discovery.stop()
         self.root.destroy()

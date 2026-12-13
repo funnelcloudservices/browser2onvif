@@ -72,6 +72,7 @@ class Launcher:
         self.port = 0
         self.token = ""
         self.window = None
+        self.tracker = None
         self.quitting = threading.Event()
 
     def start_server(self):
@@ -143,12 +144,25 @@ class Launcher:
         icon.run()
         return True
 
+    def start_window_tracker(self):
+        """Remember the window's position, size and maximized state (window_state.json), restoring it when it opens."""
+        try:
+            import platform_win
+            import window_tracker
+            self.tracker = window_tracker.WindowTracker(platform_win.support_dir_path(), title=APP_TITLE)
+            self.tracker.start()
+        except Exception:
+            self.tracker = None   # window memory is a convenience; never block the app
+
     def run(self):
         self.start_server()
+        self.start_window_tracker()
         try:
             if not self.run_tray():
                 self.open_window()
         finally:
+            if self.tracker:
+                self.tracker.stop()
             self.shutdown_server()
 
 

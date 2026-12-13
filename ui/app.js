@@ -85,6 +85,68 @@
   const MAX_LOGS = 1000;
   let editingId = null;
 
+  // ---------- remembered open-screen settings ----------
+  // Saved on the server (<support dir>/ui_state.json) because the desktop apps listen on a new random port every
+  // launch, so localStorage (scoped to host:port) alone would reset. localStorage is only the instant fallback.
+  // Only whitelisted, non-sensitive choices: view, NVR tab/camera, theme, log filter, auto-scroll, update-feed panel.
+  const UI_STATE_KEY = 'b2o_ui_state';
+  const UI_STATE_KEYS = ['view', 'nvr_tab', 'nvr_camera', 'theme', 'log_filter', 'auto_scroll', 'update_feed_open'];
+  let uiState = {};
+  let uiPending = {};
+  let uiSaveTimer = 0;
+  let uiRestoring = false;
+
+  function pickUiState(obj) {
+    const out = {};
+    if (obj && typeof obj === 'object') UI_STATE_KEYS.forEach((k) => { if (k in obj) out[k] = obj[k]; });
+    return out;
+  }
+
+  function readLocalUiState() {
+    try { return pickUiState(JSON.parse(localStorage.getItem(UI_STATE_KEY) || '{}')); } catch (_) { return {}; }
+  }
+
+  function flushUiState() {
+    clearTimeout(uiSaveTimer);
+    uiSaveTimer = 0;
+    const patch = uiPending;
+    uiPending = {};
+    if (!Object.keys(patch).length || !token) return Promise.resolve();
+    return api('/api/ui-state', { method: 'PUT', body: patch }).catch(() => { /* remembered settings are best effort */ });
+  }
+
+  function saveUiState(patch) {
+    if (uiRestoring) return;
+    Object.assign(uiState, pickUiState(patch));
+    Object.assign(uiPending, pickUiState(patch));
+    try { localStorage.setItem(UI_STATE_KEY, JSON.stringify(uiState)); } catch (_) { /* storage blocked */ }
+    clearTimeout(uiSaveTimer);
+    uiSaveTimer = setTimeout(flushUiState, 400);
+  }
+
+  async function loadUiState() {
+    uiState = readLocalUiState();
+    try { Object.assign(uiState, pickUiState(await api('/api/ui-state'))); } catch (_) { /* keep the local copy */ }
+    return uiState;
+  }
+
+  function restoreUiState(saved) {
+    uiRestoring = true;
+    try {
+      if (['unifi', 'blueiris', 'generic'].includes(saved.nvr_tab)) setNvrTab(saved.nvr_tab);
+      if (typeof saved.nvr_camera === 'string') nvr.selected = saved.nvr_camera;
+      if (['all', 'errors', 'camera'].includes(saved.log_filter)) $('#logFilter').value = saved.log_filter;
+      if (typeof saved.auto_scroll === 'boolean') $('#autoScroll').checked = saved.auto_scroll;
+      if (saved.update_feed_open === true) $('#updFeedDetails').open = true;
+      if (THEMES.includes(saved.theme)) applyTheme(saved.theme);
+      showView(['cameras', 'nvrs', 'logs', 'settings'].includes(saved.view) ? saved.view : 'cameras');
+    } finally {
+      uiRestoring = false;
+    }
+  }
+
+  window.addEventListener('pagehide', () => { flushUiState(); });
+
   // ---------- helpers ----------
   function el(tag, cls, text) {
     const node = document.createElement(tag);
@@ -142,6 +204,7 @@
     $$('main section[id^="view-"], section.view').forEach((s) => s.classList.toggle('active', s.id === 'view-' + name));
     if (name === 'logs') renderLogs(true);
     if (name === 'nvrs') loadNvrConfigs(true);
+    saveUiState({ view: name });
   }
 
   // ---------- cameras ----------
@@ -2170,7 +2233,7 @@
     $('#unifiCheck').addEventListener('click', checkUnifi);
     $('#unifiResetPin').addEventListener('click', resetUnifiPin);
 
-    $$('[data-nvr-tab]').forEach((b) => b.addEventListener('click', () => setNvrTab(b.dataset.nvrTab)));
+    $$('[data-nvr-tab]').forEach((b) => b.addEventListener('click', () => { setNvrTab(b.dataset.nvrTab); saveUiState({ nvr_tab: nvr.tab }); }));
     $('#biForm').addEventListener('submit', saveBlueIris);
     $('#biTest').addEventListener('click', testBlueIris);
     ['#biHost', '#biUser', '#biHttps', '#biVerify'].forEach((sel) => {
@@ -2178,11 +2241,12 @@
       $(sel).addEventListener('change', () => { nvr.biDirty = true; });
     });
     $('#biHttps').addEventListener('change', () => { $('#biVerifyWrap').hidden = !$('#biHttps').checked; });
-    $('#nvrCamera').addEventListener('change', (e) => { nvr.selected = e.target.value; renderGeneric(); });
+    $('#nvrCamera').addEventListener('change', (e) => { nvr.selected = e.target.value; renderGeneric(); saveUiState({ nvr_camera: nvr.selected }); });
 
     $('#logSearch').addEventListener('input', () => renderLogs(true));
-    $('#logFilter').addEventListener('change', () => renderLogs(true));
-    $('#autoScroll').addEventListener('change', () => { if ($('#autoScroll').checked) renderLogs(true); });
+    $('#logFilter').addEventListener('change', () => { renderLogs(true); saveUiState({ log_filter: $('#logFilter').value }); });
+    $('#autoScroll').addEventListener('change', () => { saveUiState({ auto_scroll: $('#autoScroll').checked }); if ($('#autoScroll').checked) renderLogs(true); });
+    $('#updFeedDetails').addEventListener('toggle', () => saveUiState({ update_feed_open: $('#updFeedDetails').open }));
     $('#clearLogs').addEventListener('click', async () => {
       const done = await run(() => api('/api/logs/clear', { method: 'POST' }), 'Logs cleared');
       if (done) { logs.length = 0; renderLogs(true); }
@@ -2201,6 +2265,7 @@
     }));
     $$('[data-theme-choice]').forEach((b) => b.addEventListener('click', () => {
       const mode = applyTheme(b.dataset.themeChoice);
+      saveUiState({ theme: mode });
       toast('Appearance: ' + mode.charAt(0).toUpperCase() + mode.slice(1));
     }));
     $('#previewClose').addEventListener('click', closePreview);
@@ -2219,7 +2284,7 @@
     if (!(await ensureToken())) { setConnection(false, 'no access token; reopen from the app'); return; }
     wire();
     applyTheme(readTheme(), false);
-    showView('cameras');
+    restoreUiState(await loadUiState());
     await refresh(true);
     loadUpdateStatus();
     connectEvents();
