@@ -308,17 +308,58 @@ $ICON_KEY
 EOF
 plutil -lint "$STAGE/Contents/Info.plist" >/dev/null
 
-# Ad-hoc sign so macOS keeps one identity for firewall / local-network prompts.
+# Code signing.
+#  * B2O_SIGN_IDENTITY set (a SHA-1 or name of a code-signing identity; CI passes the Funnel Cloud Services
+#    self-signed certificate): sign every Mach-O inside-out with the hardened runtime, then the bundle, and pin the
+#    designated requirement to the certificate's leaf. Every build then has the SAME designated requirement, so macOS
+#    TCC (Screen Recording, ...) keeps its grants across updates. Any failure is fatal.
+#    B2O_SIGN_KEYCHAIN optionally names the keychain that holds the identity.
+#  * Otherwise: ad-hoc sign so macOS keeps one identity for firewall / local-network prompts (a new cdhash every build).
 xattr -cr "$STAGE" || true
-# Sign the helper first so the bundle signature covers a signed nested binary.
-codesign --force --sign - --identifier "$BUNDLE_ID.screencap" "$STAGE/Contents/Resources/b2o-screencap" >/dev/null 2>&1 \
-  || echo "    (ad-hoc codesign of b2o-screencap skipped)"
-# Ad-hoc sign every Mach-O in pylib (Pillow .so + PIL/.dylibs) first: arm64 macOS refuses to load unsigned code,
-# and codesign --deep does not descend into Contents/Resources.
-if [[ -d "$STAGE/Contents/Resources/pylib" ]]; then
-  find "$STAGE/Contents/Resources/pylib" -type f \( -name '*.so' -o -name '*.dylib' \) -print0     | xargs -0 -n 50 codesign --force --sign - >/dev/null 2>&1 || echo "    (ad-hoc codesign of pylib skipped)"
+SIGN_IDENTITY="${B2O_SIGN_IDENTITY:-}"
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  KEYCHAIN_ARGS=()
+  if [[ -n "${B2O_SIGN_KEYCHAIN:-}" ]]; then KEYCHAIN_ARGS=(--keychain "$B2O_SIGN_KEYCHAIN"); fi
+  sign_one() {   # <path> [extra codesign args...]; hardened runtime, no timestamp server (self-signed)
+    local target="$1"; shift
+    codesign --force --options runtime --timestamp=none -s "$SIGN_IDENTITY" ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} "$@" "$target" \
+      || die "codesign failed for $target"
+  }
+  echo "==> Signing with identity $SIGN_IDENTITY (hardened runtime)"
+  # Nested code first: the helper, ffmpeg, every Mach-O in pylib (codesign --deep does not descend into Contents/Resources) and Frameworks.
+  sign_one "$STAGE/Contents/Resources/b2o-screencap" --identifier "$BUNDLE_ID.screencap"
+  sign_one "$STAGE/Contents/Resources/ffmpeg"
+  if [[ -d "$STAGE/Contents/Resources/pylib" ]]; then
+    while IFS= read -r -d '' nested; do sign_one "$nested"; done \
+      < <(find "$STAGE/Contents/Resources/pylib" -type f \( -name '*.so' -o -name '*.dylib' \) -print0)
+  fi
+  if [[ -d "$STAGE/Contents/Frameworks" ]]; then
+    while IFS= read -r -d '' nested; do
+      if file "$nested" | grep -q "Mach-O"; then sign_one "$nested"; fi
+    done < <(find "$STAGE/Contents/Frameworks" -type f -print0)
+  fi
+  # Stable designated requirement: this bundle id signed by this exact certificate (leaf SHA-1).
+  if [[ "$SIGN_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+    LEAF_SHA1="$(printf '%s' "$SIGN_IDENTITY" | tr 'a-f' 'A-F')"
+    sign_one "$STAGE" --deep -r="designated => identifier \"$BUNDLE_ID\" and certificate leaf = H\"$LEAF_SHA1\""
+  else
+    sign_one "$STAGE" --deep   # codesign's default requirement for a non-Apple certificate already pins the leaf
+  fi
+  codesign --verify --deep --strict --verbose=2 "$STAGE" || die "codesign verification failed"
+  echo "==> Designated requirement:"
+  codesign -dr - "$STAGE" 2>&1 | sed 's/^/    /'
+  codesign -dvv "$STAGE" 2>&1 | grep -E '^(Identifier|Authority|Signature|Format|CodeDirectory|TeamIdentifier|Runtime)' | sed 's/^/    /' || true
+else
+  # Sign the helper first so the bundle signature covers a signed nested binary.
+  codesign --force --sign - --identifier "$BUNDLE_ID.screencap" "$STAGE/Contents/Resources/b2o-screencap" >/dev/null 2>&1 \
+    || echo "    (ad-hoc codesign of b2o-screencap skipped)"
+  # Ad-hoc sign every Mach-O in pylib (Pillow .so + PIL/.dylibs) first: arm64 macOS refuses to load unsigned code,
+  # and codesign --deep does not descend into Contents/Resources.
+  if [[ -d "$STAGE/Contents/Resources/pylib" ]]; then
+    find "$STAGE/Contents/Resources/pylib" -type f \( -name '*.so' -o -name '*.dylib' \) -print0     | xargs -0 -n 50 codesign --force --sign - >/dev/null 2>&1 || echo "    (ad-hoc codesign of pylib skipped)"
+  fi
+  codesign --force --deep --sign - "$STAGE" >/dev/null 2>&1 || echo "    (ad-hoc codesign skipped)"
 fi
-codesign --force --deep --sign - "$STAGE" >/dev/null 2>&1 || echo "    (ad-hoc codesign skipped)"
 defaults write "$BUNDLE_ID" ApplePersistenceIgnoreState -bool YES >/dev/null 2>&1 || true
 
 if [[ $INSTALL -eq 0 ]]; then

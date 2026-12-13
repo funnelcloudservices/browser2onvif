@@ -294,7 +294,16 @@ if [[ $WANT_STAMP -eq 1 ]]; then
   else
     remove_plist_key "$STAGED_PLIST" B2OExpiresAt
   fi
-  if [[ -z "$SIGN_IDENTITY" ]] && command -v codesign >/dev/null 2>&1; then
+  if [[ -z "$SIGN_IDENTITY" && -n "${B2O_SIGN_IDENTITY:-}" ]] && command -v codesign >/dev/null 2>&1; then
+    # Editing Info.plist breaks the bundle seal; re-seal the staged copy with the same self-signed identity
+    # (nested code keeps the signatures build_app.sh gave it) and the same designated requirement.
+    SEAL_ARGS=(--force --deep --options runtime --timestamp=none -s "$B2O_SIGN_IDENTITY")
+    if [[ -n "${B2O_SIGN_KEYCHAIN:-}" ]]; then SEAL_ARGS+=(--keychain "$B2O_SIGN_KEYCHAIN"); fi
+    if [[ "$B2O_SIGN_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+      SEAL_ARGS+=("-r=designated => identifier \"com.browser2onvif.app\" and certificate leaf = H\"$(printf '%s' "$B2O_SIGN_IDENTITY" | tr 'a-f' 'A-F')\"")
+    fi
+    codesign "${SEAL_ARGS[@]}" "$STAGE/$APP_NAME.app" || die "re-sign of the staged app with $B2O_SIGN_IDENTITY failed"
+  elif [[ -z "$SIGN_IDENTITY" ]] && command -v codesign >/dev/null 2>&1; then
     # Editing Info.plist breaks the app's ad-hoc seal; re-seal the staged copy.
     codesign --force --deep --sign - "$STAGE/$APP_NAME.app" >/dev/null 2>&1 || warn "ad-hoc re-sign of the staged app failed"
   fi

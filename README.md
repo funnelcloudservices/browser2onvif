@@ -126,9 +126,11 @@ xattr -dr com.apple.quarantine /Applications/Browser2ONVIF.app
 
 You only need to do this once; in-app updates keep working afterwards. Apple Developer ID signing and notarization are on the [roadmap](#roadmap-code-signing), which should remove this step.
 
+macOS builds are signed with a consistent Funnel Cloud Services certificate, so permissions such as Screen Recording persist across updates (re-grant them once after the first update that is signed this way). Apple notarization is still on the [roadmap](#roadmap-code-signing).
+
 ### Screen Recording "not granted" after updating (macOS alpha)
 
-After updating an alpha build, App Window / Display cameras may report **"Screen Recording permission is not granted"** even though Browser2ONVIF is already toggled on in System Settings. Alpha builds are ad-hoc signed (not yet signed with an Apple Developer ID certificate), so each update gets a new code signature. macOS keeps the Screen Recording toggle tied to the old build's signature, and toggling it off and back on does not refresh it. To fix:
+After updating an alpha build, App Window / Display cameras may report **"Screen Recording permission is not granted"** even though Browser2ONVIF is already toggled on in System Settings. Alpha builds before the Funnel Cloud Services signing certificate was introduced were ad-hoc signed, so each update got a new code signature (builds from this release on are signed with a consistent certificate, so this should not recur). macOS keeps the Screen Recording toggle tied to the old build's signature, and toggling it off and back on does not refresh it. To fix:
 
 1. Quit Browser2ONVIF.
 2. Open **System Settings → Privacy & Security → Screen & System Audio Recording**, select **Browser2ONVIF**, and click the **−** (minus) button to remove the stale entry (don't just toggle it off). Or run:

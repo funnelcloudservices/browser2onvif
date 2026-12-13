@@ -720,6 +720,13 @@ result, base, root, out, app, env = dmg_run(["--channel", "beta"], env_extra={"C
 calls = open(env["SHIM_LOG"]).read()
 ok(result.returncode == 0 and "codesign --deep --force --options runtime --timestamp --sign" in calls and "codesign --force --deep --sign -" not in calls
    and staged_info(base).get("B2OExpiresAt") == iso(B + datetime.timedelta(days=60)), "with a signing identity the staged app is stamped first, then Developer ID signed (no ad hoc re-seal)")
+# self-signed identity (CI): the stamped staged app is re-sealed with the same identity and the pinned requirement, never ad hoc
+sha1 = "6C" * 20
+result, base, root, out, app, env = dmg_run(["--channel", "beta"], env_extra={"B2O_SIGN_IDENTITY": sha1, "B2O_SIGN_KEYCHAIN": "/tmp/b2o-test.keychain-db"})
+calls = open(env["SHIM_LOG"]).read()
+ok(result.returncode == 0 and "codesign --force --deep --options runtime --timestamp=none -s " + sha1 in calls and "--keychain /tmp/b2o-test.keychain-db" in calls
+   and '-r=designated => identifier "com.browser2onvif.app" and certificate leaf = H"' + sha1 + '"' in calls and "codesign --force --deep --sign -" not in calls,
+   "B2O_SIGN_IDENTITY: stamped staged app is re-sealed with the self-signed identity and pinned designated requirement (no ad hoc)")
 # forwarding to build_app.sh
 result, base, root, out, app, env = dmg_run(["--channel", "beta", "--expires-days", "10"], use_app=False, stub_build=True)
 if result.returncode != 0:

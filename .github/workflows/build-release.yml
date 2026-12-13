@@ -53,7 +53,7 @@ jobs:
                    tests/test_screen_capture.py tests/test_security_hardening.py tests/test_updater.py \
                    tests/smoke_test_ui.py tests/test_windows_port.py tests/test_lgpl_ffmpeg.py \
                    tests/test_docker_support.py tests/test_diagnostics.py tests/test_ui_form_persistence.py tests/test_overlays.py \
-                   tests/test_camera_resolution_fps.py tests/test_ip_pinning.py tests/test_window_ui_state.py tests/test_camera_windows.py tests/test_unifi_adopt.py tests/test_unifi_adoption_status.py tests/test_unifi_adopt_verifying.py tests/test_addr_in_use.py; do
+                   tests/test_camera_resolution_fps.py tests/test_ip_pinning.py tests/test_window_ui_state.py tests/test_camera_windows.py tests/test_unifi_adopt.py tests/test_unifi_adoption_status.py tests/test_unifi_adopt_verifying.py tests/test_addr_in_use.py tests/test_macos_signing.py; do
             echo "::group::$t"; python "$t"; echo "::endgroup::"
           done
           python -m unittest -v tests/test_dmg_packaging.py
@@ -83,10 +83,49 @@ jobs:
         run: |
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then v="$GITHUB_REF_NAME"; v="${v#v}"; else v="$(sed -n 's/^APP_VERSION = "\(.*\)"/\1/p' updater.py)"; fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Import the code-signing certificate (ad-hoc fallback when the secrets are absent)
+        id: sign
+        env:
+          # Only this step sees the certificate. This workflow has no pull-request triggers of any kind,
+          # so forks and pull requests never get these secrets (and fall back to ad-hoc signing).
+          MACOS_SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MACOS_SIGN_P12_BASE64:-}" || -z "${MACOS_SIGN_P12_PASSWORD:-}" ]]; then
+            echo "::notice::Code-signing secrets are not available; this build is signed ad hoc (permissions will not persist across updates)."
+            echo "identity=" >> "$GITHUB_OUTPUT"
+            echo "keychain=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::add-mask::$MACOS_SIGN_P12_PASSWORD"
+          KEYCHAIN="$RUNNER_TEMP/b2o-signing.keychain-db"
+          KEYCHAIN_PW="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEYCHAIN_PW"
+          P12="$RUNNER_TEMP/b2o-signing.p12"
+          printf '%s' "$MACOS_SIGN_P12_BASE64" | base64 --decode > "$P12"
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security import "$P12" -k "$KEYCHAIN" -f pkcs12 -P "$MACOS_SIGN_P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$P12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
+          # Put the temporary keychain first on the user search list (keep the existing ones).
+          existing="$(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"$//')"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$KEYCHAIN" $existing
+          # No -v: a self-signed certificate is not "trusted", but codesign can still sign with it by hash.
+          IDENTITY="$(security find-identity -p codesigning "$KEYCHAIN" | awk '/Browser2ONVIF Self-Signed \(Funnel Cloud Services\)/ {print $2; exit}')"
+          if [[ ! "$IDENTITY" =~ ^[0-9A-F]{40}$ ]]; then echo "::error::signing identity not found in the temporary keychain"; exit 1; fi
+          echo "Signing identity (certificate SHA-1): $IDENTITY"
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "keychain=$KEYCHAIN" >> "$GITHUB_OUTPUT"
       - name: Build .dmg
         env:
           VERSION: ${{ steps.ver.outputs.version }}
           B2O_VERSION: ${{ steps.ver.outputs.version }}   # full semver -> Info.plist B2OVersion
+          B2O_SIGN_IDENTITY: ${{ steps.sign.outputs.identity }}   # empty => ad-hoc (build_app.sh)
+          B2O_SIGN_KEYCHAIN: ${{ steps.sign.outputs.keychain }}
         run: |
           set -euo pipefail
           args=(--channel "$CHANNEL" --version "$VERSION" --no-finder-layout)
@@ -104,6 +143,29 @@ jobs:
           ./scripts/verify_ffmpeg_lgpl_macos.sh "$app/ffmpeg"
           test -s "$app/licenses/THIRD_PARTY_NOTICES.md" && test -s "$app/licenses/FFMPEG-COPYING.LGPLv2.1"
           echo "dmg size: $(du -h "$dmg" | cut -f1)"
+      - name: Verify the .dmg signature (same identity and designated requirement every build)
+        env:
+          SIGN_IDENTITY: ${{ steps.sign.outputs.identity }}
+        run: |
+          set -euo pipefail
+          dmg="$(ls dist/*.dmg | head -n 1)"
+          mnt="$(mktemp -d)"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt" >/dev/null
+          trap 'hdiutil detach "$mnt" -quiet || true' EXIT
+          app="$mnt/Browser2ONVIF.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          echo "--- designated requirement:"; codesign -dr - "$app"
+          codesign -dvv "$app" 2>&1 | grep -E '^(Identifier|Authority|Signature|Format|TeamIdentifier|Runtime)' || true
+          if [[ -n "$SIGN_IDENTITY" ]]; then
+            dr="$(codesign -dr - "$app" 2>&1)"
+            dr="$(printf '%s' "$dr" | tr 'A-F' 'a-f')"   # codesign prints the hash in lower case
+            expect="certificate leaf = H\"$(printf '%s' "$SIGN_IDENTITY" | tr 'A-F' 'a-f')\""
+            [[ "$dr" == *'identifier "com.browser2onvif.app"'* && "$dr" == *"$expect"* ]] || { echo "::error::designated requirement does not pin the signing certificate"; exit 1; }
+            codesign -dvv "$app" 2>&1 | grep -q 'Browser2ONVIF Self-Signed (Funnel Cloud Services)' || { echo "::error::app is not signed with the Funnel Cloud Services certificate"; exit 1; }
+            echo "Signed with the Funnel Cloud Services certificate $SIGN_IDENTITY; requirement pins it."
+          else
+            echo "::notice::ad-hoc signed build (no signing secrets)"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: browser2onvif-macos
@@ -111,6 +173,15 @@ jobs:
             dist/*.dmg
             dist/*.dmg.sha256
           if-no-files-found: error
+      - name: Remove the signing keychain
+        if: always()
+        env:
+          SIGN_KEYCHAIN: ${{ steps.sign.outputs.keychain }}
+        run: |
+          set +e
+          rm -f "$RUNNER_TEMP/b2o-signing.p12"
+          if [[ -n "$SIGN_KEYCHAIN" ]]; then security delete-keychain "$SIGN_KEYCHAIN"; fi
+          exit 0
 
   build-windows:
     name: Windows Setup.exe
