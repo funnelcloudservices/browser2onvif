@@ -189,6 +189,8 @@ class Controller:
         self.subscribers_lock = threading.Lock()
         self.runtimes = {}
         self.unifi_result = None
+        self._adoption_cache = None  # (key, time, result) behind /api/unifi/adoption-status
+        self._adoption_lock = threading.Lock()
         self.update_check_lock = threading.Lock()   # one live update check at a time
         self.update_state_lock = threading.Lock()   # guards update_result / update_download
         self.update_result = None                   # latest check result (cached for the UI)
@@ -832,6 +834,40 @@ class Controller:
                             "shared_ip": not runtime.owns_alias, "username": user, "password": password})
         return targets
 
+    ADOPTION_TTL = 30.0
+
+    def adoption_status(self, force=False):
+        """Which running cameras UniFi Protect has (read-only), cached ~30 s. Never raises."""
+        targets = []
+        for spec in self.cameras():
+            runtime = self.runtimes.get(spec["id"])
+            if runtime and runtime.state == "running" and runtime.advertised_ip and runtime.onvif_port:
+                targets.append({"id": spec["id"], "host": f"{runtime.advertised_ip}:{runtime.onvif_port}",
+                                "shared_ip": not runtime.owns_alias})
+        host, username, password = self._unifi_login()
+        configured = bool(str(host or "").strip())
+        key = (host, username, tuple((t["id"], t["host"]) for t in targets))
+        with self._adoption_lock:
+            cached = self._adoption_cache
+            if not force and cached and cached[0] == key and time.time() - cached[1] < self.ADOPTION_TTL:
+                return cached[2]
+            if not targets:
+                result = {"ok": True, "reason": "", "cameras": {}, "adopted": 0, "total": 0, "at": time.time()}
+            elif not configured:
+                result = unifi._status_failure(targets, "No UniFi console is set up. Add one on the NVRs tab to see adoption status.")
+            else:
+                try:
+                    result = unifi.get_adoption_status(host, username, password, targets)
+                except Exception as error:  # status is best effort; never break the camera list
+                    result = unifi._status_failure(targets, f"Could not check UniFi Protect ({type(error).__name__}).")
+            result["configured"] = configured
+            self._adoption_cache = (key, time.time(), result)
+            return result
+
+    def _forget_adoption_status(self):
+        with self._adoption_lock:
+            self._adoption_cache = None
+
     def adopt_unifi_camera(self, camera_id):
         if not any(spec["id"] == camera_id for spec in self.cameras()):
             raise LookupError("That camera no longer exists.")
@@ -843,6 +879,7 @@ class Controller:
         result = unifi.adopt_camera(host, username, password, target["host"], target["username"],
                                     target["password"], target["name"])
         self.log(f"Adopt in Protect, {target['name']} ({target['host']}): {result['message']}")
+        self._forget_adoption_status()
         return {"ok": bool(result["ok"]), "already_adopted": bool(result.get("already_adopted")),
                 "needs_login": bool(result.get("needs_login")), "message": result["message"], "host": target["host"]}
 
@@ -853,6 +890,7 @@ class Controller:
         host, username, password = self._unifi_login()
         result = unifi.adopt_many(host, username, password, targets)
         self.log(f"Adopt running cameras in Protect: {result['message']}")
+        self._forget_adoption_status()
         self.unifi_result = {"message": result["message"], "ok": bool(result["ok"]), "at": time.time()}
         return {key: result.get(key) for key in ("ok", "adopted", "already_adopted", "failed", "results", "message", "needs_login")}
 
@@ -1549,6 +1587,8 @@ class Handler(BaseHTTPRequestHandler):
             info = dict(ctl.build_expiry())
             info["version"] = updater.get_current_version()
             return self._json(200, info)
+        if path == "/api/unifi/adoption-status":   # read-only, cached ~30 s; ?refresh=1 skips the cache
+            return self._json(200, ctl.adoption_status(force=query.get("refresh") == ["1"]))
         if path == "/api/nvr/configs":
             try:
                 return self._json(200, ctl.nvr_configs((query.get("camera") or [""])[0]))

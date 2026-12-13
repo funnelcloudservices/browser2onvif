@@ -307,6 +307,13 @@ h2 { font-size: 16px; font-weight: 650; margin: 0 0 14px; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .card-title { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .card-name { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* "Protect" pill next to the name once UniFi Protect has the camera (amber while Protect shows it offline) */
+.protect-badge { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 7px 0 5px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 650; letter-spacing: 0.02em; line-height: 1; white-space: nowrap;
+  color: var(--adopt); background: var(--adopt-soft); border: 1px solid var(--adopt-border); }
+.protect-badge svg { width: 10px; height: 10px; }
+.protect-badge.offline { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.protect-badge[hidden] { display: none; }
 .card-state { font-size: 11px; font-weight: 600; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.05em; }
 .card-state.running { color: var(--live); }
 .card-state.starting { color: var(--warn); }
@@ -342,6 +349,18 @@ h2 { font-size: 16px; font-weight: 650; margin: 0 0 14px; }
 /* "Adopt in Protect" gets its own full-width row below the primary actions. */
 .card-actions .adopt-btn { order: 10; flex: 1 0 100%; width: 100%; height: 32px; padding: 0 16px; text-align: center; overflow: hidden; text-overflow: ellipsis; }
 .card-actions .adopt-btn[hidden], .card-actions .restart-btn[hidden] { display: none; }
+/* Adopt button mirrors the camera's real UniFi Protect state (/api/unifi/adoption-status) */
+.adopt-btn.adopt-in { background: color-mix(in srgb, var(--success) 12%, transparent); border-color: color-mix(in srgb, var(--success) 40%, transparent); color: var(--success); }
+.adopt-btn.adopt-in:hover:not(:disabled) { background: color-mix(in srgb, var(--success) 18%, transparent); border-color: var(--success); color: var(--success); box-shadow: none; }
+.adopt-btn.adopt-in::after, .adopt-btn.adopt-offline::after, .adopt-btn.adopt-unknown::after { display: none; }
+.adopt-btn.adopt-offline { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 45%, transparent); color: var(--warn); }
+.adopt-btn.adopt-offline:hover:not(:disabled) { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn) 35%, transparent); }
+.adopt-btn.adopt-unknown { background: transparent; border-color: var(--border-strong); color: var(--text-2); }
+.adopt-btn.adopt-unknown:hover:not(:disabled) { background: transparent; border-color: var(--text-3); color: var(--text); box-shadow: none; }
+.adopt-btn.adopt-needed { animation: adopt-pulse 2.4s ease-in-out infinite; }
+.adopt-btn.adopt-needed:hover, .adopt-btn.adopt-needed:disabled { animation: none; }
+@keyframes adopt-pulse { 0%, 100% { box-shadow: 0 0 0 0 var(--adopt-glow); } 50% { box-shadow: 0 0 0 4px transparent, 0 0 12px var(--adopt-glow); } }
+@media (prefers-reduced-motion: reduce) { .adopt-btn.adopt-needed { animation: none; } }
 .adopt-results { list-style: none; margin: 8px 0 0; padding: 0; font-weight: 400; }
 .adopt-results li { margin: 2px 0; }
 

@@ -8,6 +8,7 @@ import re
 import ssl
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -507,8 +508,10 @@ def _adopted_hosts(bootstrap):
     rows = bootstrap.get("cameras") if isinstance(bootstrap, dict) else None
     found = set()
     for row in rows if isinstance(rows, list) else []:
-        if not isinstance(row, dict):
-            continue
+        if not isinstance(row, dict) or row.get("isAdopted") is False:
+            continue  # discovered but never adopted: not "already in Protect"
+        info = row.get("thirdPartyCameraInfo")
+        port = str(info.get("port") or "").strip() if isinstance(info, dict) else ""
         for key in _HOST_KEYS:
             value = row.get(key)
             if isinstance(value, str) and value.strip():
@@ -516,6 +519,8 @@ def _adopted_hosts(bootstrap):
                 found.add(_host_only(text))
                 if "://" not in text and text.count(":") == 1:
                     found.add(text)
+                elif port and "://" not in text and ":" not in text:
+                    found.add(f"{text}:{port}")
     return found
 
 
@@ -626,3 +631,124 @@ def adopt_many(host, username, password, targets):
     return {"ok": failed == 0 and bool(results), "adopted": new, "already_adopted": already, "failed": failed,
             "results": results, "message": message}
 
+
+# Read-only adoption status: which of our running cameras Protect already has, so each card's Adopt button can
+# say "In Protect", "In Protect · Offline" or "Needs Adoption". Protect 7.x keeps a third-party camera's IP in
+# "host" (sometimes "connectionHost") and its ONVIF port in thirdPartyCameraInfo.port; discovered cameras that
+# were never adopted are listed too, with isAdopted false.
+
+CAMERAS_PATH = "/proxy/protect/api/cameras"
+ADOPTION_STATES = ("adopted", "adopted_offline", "pending", "not_adopted", "unknown")
+
+
+def _protect_port(row):
+    """ONVIF port of a Protect camera row (thirdPartyCameraInfo.port, else the port in host), or ''."""
+    info = row.get("thirdPartyCameraInfo")
+    port = info.get("port") if isinstance(info, dict) else None
+    if port not in (None, ""):
+        return str(port).strip()
+    for key in ("host", "connectionHost"):
+        text = str(row.get(key) or "").strip()
+        if "://" not in text and text.count(":") == 1:
+            return text.split(":", 1)[1]
+    return ""
+
+
+def _row_ip(row):
+    for key in _HOST_KEYS:
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return _host_only(value)
+    return ""
+
+
+def _row_state(row):
+    """adopted / adopted_offline / pending for one Protect camera row."""
+    if row.get("isAdopted") is True and not row.get("isAdoptedByOther"):
+        state = str(row.get("state") or "").upper()
+        connected = row.get("isConnected")
+        if state == "CONNECTED" or connected is True or (not state and connected is None):
+            return "adopted"
+        return "adopted_offline"
+    return "pending"
+
+
+def _rows(payload):
+    if isinstance(payload, dict):
+        payload = payload.get("cameras")
+    return [row for row in payload if isinstance(row, dict)] if isinstance(payload, list) else []
+
+
+def match_adoption(rows, targets):
+    """Match our cameras to Protect camera rows by IP and ONVIF port.
+
+    targets: [{"id", "host": "ip:port", "shared_ip"}]. A Protect row with no port only matches a camera that has
+    its IP to itself. When several rows match, an adopted one wins over a merely discovered one."""
+    rank = {"adopted": 3, "adopted_offline": 2, "pending": 1}
+    parsed = []
+    for target in targets:
+        text = str(target.get("host") or "").strip().lower()
+        ip, _sep, port = text.rpartition(":") if text.count(":") == 1 else (text, "", "")
+        parsed.append((target, ip, port))
+    ip_counts = {}
+    for _t, ip, _p in parsed:
+        ip_counts[ip] = ip_counts.get(ip, 0) + 1
+    result = {}
+    for target, ip, port in parsed:
+        best = None
+        for row in _rows(rows):
+            if not ip or _row_ip(row) != ip:
+                continue
+            row_port = _protect_port(row)
+            if row_port:
+                if row_port != port:
+                    continue
+            elif target.get("shared_ip") or ip_counts[ip] > 1:
+                continue
+            state = _row_state(row)
+            if best is None or rank[state] > rank[best[0]]:
+                best = (state, row)
+        if best is None:
+            result[target["id"]] = {"state": "not_adopted", "protect_name": "", "protect_id": ""}
+        else:
+            result[target["id"]] = {"state": best[0], "protect_name": str(best[1].get("name") or ""),
+                                    "protect_id": str(best[1].get("id") or "")}
+    return result
+
+
+def _status_failure(targets, reason):
+    return {"ok": False, "reason": reason, "adopted": 0, "total": len(targets), "at": time.time(),
+            "cameras": {t["id"]: {"state": "unknown", "protect_name": "", "protect_id": "", "reason": reason}
+                        for t in targets}}
+
+
+def get_adoption_status(host, username, password, targets):
+    """Ask Protect which of targets it has. Read-only. Returns {ok, reason, cameras: {id: {state, ...}}, adopted, total}.
+
+    'adopted' counts cameras that are in Protect (online or offline). Any failure marks every camera 'unknown'."""
+    targets = [t for t in targets or [] if isinstance(t, dict) and t.get("id")]
+    try:
+        base = _base(host)
+    except ValueError as error:
+        return _status_failure(targets, str(error))
+    if not base:
+        return _status_failure(targets, "No UniFi console is set up. Add one on the NVRs tab to see adoption status.")
+    username = (username or "").strip()
+    password = (password or "").strip()
+    if not (username and password):
+        return _status_failure(targets, "Adoption status needs the local UniFi username and password on the NVRs tab.")
+    context = _opener(base)
+    session, login_error = _login(base, username, password, context)
+    if session is None:
+        if _PIN_MARK in login_error:
+            return _status_failure(targets, f"UniFi console did not answer at {base}. {login_error}")
+        return _status_failure(targets, _redact(f"Could not sign in to UniFi as {username}: {login_error}", password))
+    payload, error = _get_json(base + CAMERAS_PATH, context, session=session)
+    if not _rows(payload):
+        boot, boot_error = _get_json(base + BOOTSTRAP_PATH, context, session=session)
+        if boot is None and payload is None:
+            return _status_failure(targets, f"Could not read the camera list from UniFi Protect. {error or boot_error}".strip())
+        payload = boot if _rows(boot) else payload
+    cameras = match_adoption(_rows(payload), targets)
+    adopted = sum(1 for item in cameras.values() if item["state"] in ("adopted", "adopted_offline"))
+    return {"ok": True, "reason": "", "cameras": cameras, "adopted": adopted, "total": len(targets), "at": time.time()}
