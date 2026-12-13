@@ -2,7 +2,7 @@
 """Browser2ONVIF built-in update checker (stdlib only, UI-free).
 
 * Reads the running version from Info.plist (inside Browser2ONVIF.app) or falls back to APP_VERSION.
-* Understands two HTTPS feeds: a custom updates.json and the GitHub Releases API (/releases/latest).
+* Understands two HTTPS feeds: a custom updates.json and the GitHub Releases API (/releases/latest; pre-release builds read /releases).
 * Downloads the .dmg to a .part file, verifies its SHA-256 and only then renames it into place.
 * Every URL (feed, download, release page, redirect target) must be https://. Redirects to
   localhost / private addresses are refused unless the feed itself lives on such a host.
@@ -31,6 +31,8 @@ import platform_compat
 APP_VERSION = "2.0.0"
 REPO = "funnelcloudservices/browser2onvif"
 DEFAULT_FEED_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+# /releases/latest never returns a pre-release, so alpha / beta / rc builds read the full list instead.
+PRERELEASE_FEED_URL = f"https://api.github.com/repos/{REPO}/releases?per_page=30"
 DEFAULT_RELEASES_PAGE = f"https://github.com/{REPO}/releases"
 
 NETWORK_TIMEOUT = 10                  # seconds, connect and every read
@@ -352,11 +354,38 @@ def macos_compatible(minimum, running=None):
     return have >= wanted
 
 
-def parse_feed(data, allow_private=False):
+def is_prerelease_version(value):
+    """True for '2.0.0-alpha.3', '2.1.0-rc.1'; False for '2.0.0' or anything unreadable."""
+    try:
+        return bool(parse_version(value)[3])
+    except ValueError:
+        return False
+
+
+def _pick_from_list(items, include_prereleases=False):
+    """GitHub /releases (list) -> the published, non-draft release to offer, or None.
+
+    Stable builds keep the old rule: the newest non-prerelease. Pre-release builds (alpha / beta / rc)
+    also see pre-releases and get the highest version number among them all.
+    """
+    published = [item for item in items if isinstance(item, dict) and not item.get("draft")]
+    if not include_prereleases:
+        return next((item for item in published if not item.get("prerelease")), None)
+    best = None
+    for item in published:
+        try:
+            parse_version(item.get("tag_name"))
+        except ValueError:
+            continue
+        if best is None or compare_versions(item.get("tag_name"), best.get("tag_name")) > 0:
+            best = item
+    return best
+
+
+def parse_feed(data, allow_private=False, include_prereleases=False):
     """Normalize either feed format. Returns a dict; raises NoReleasesError / UpdateError."""
-    if isinstance(data, list):   # GitHub /releases (list) -> newest published, non-draft, non-prerelease
-        data = next((item for item in data if isinstance(item, dict) and not item.get("draft")
-                     and not item.get("prerelease")), None)
+    if isinstance(data, list):
+        data = _pick_from_list(data, include_prereleases)
         if data is None:
             raise NoReleasesError(NO_RELEASES_MESSAGE)
     if not isinstance(data, dict):
@@ -488,13 +517,16 @@ def is_eligible_for_update(published_at, updates_until=None):
 def check_for_update(feed_url="", current_version=None, updates_until=None, now=None):
     """Live check. Never raises: returns {status: up_to_date|update_available|no_releases|error, ...}."""
     current = current_version or get_current_version()
+    prerelease_build = is_prerelease_version(current)
     url = (feed_url or "").strip() or DEFAULT_FEED_URL
+    if url == DEFAULT_FEED_URL and prerelease_build:
+        url = PRERELEASE_FEED_URL   # alpha / beta builds follow pre-releases too
     result = {"status": "error", "current_version": current, "feed_url": url, "checked_at": now or time.time(),
               "message": ""}
     try:
         validate_https_url(url, True, "update feed URL")
         allow_private = is_private_host(_host_of(url))   # a feed on your own LAN may serve from the LAN
-        release = parse_feed(fetch_json(url, allow_private), allow_private)
+        release = parse_feed(fetch_json(url, allow_private), allow_private, prerelease_build)
         if release["sha256_url"] and release["download_url"]:
             release["sha256"] = fetch_sha256(release["sha256_url"], allow_private)
         latest = release["version"]

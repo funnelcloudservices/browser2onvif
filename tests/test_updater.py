@@ -128,6 +128,10 @@ class Feed(http.server.BaseHTTPRequestHandler):
                                     "assets": [{"name": "B2O.dmg", "browser_download_url": dl}, {"name": "B2O.dmg.sha256", "browser_download_url": b + "/nope.sha256"}]})
         if p == "/gh/list":
             return self.reply(200, [{"tag_name": "v3.0.0-rc.1", "prerelease": True}, {"tag_name": "v2.1.0", "body": "listed", "html_url": b + "/r"}])
+        if p == "/gh/prelist":
+            mk = lambda v: {"tag_name": "v" + v, "prerelease": True, "body": v, "html_url": b + "/r/" + v,
+                            "assets": [{"name": "Browser2ONVIF-" + v + "-alpha-macOS.dmg", "browser_download_url": b + "/dl/" + v + "-alpha-macOS.dmg"}]}
+            return self.reply(200, [mk("2.0.0-alpha.1"), mk("2.0.0-alpha.3"), dict(mk("2.0.0-alpha.9"), draft=True), mk("2.0.0-alpha.2")])
         if p == "/gh/emptylist":
             return self.reply(200, [])
         if p == "/gh/ratelimit":
@@ -305,6 +309,19 @@ ok(check("/gh/missingsha")["status"] == "error", "advertised checksum asset that
 r = check("/gh/list")
 ok(r["status"] == "update_available" and r["latest_version"] == "2.1.0" and r["release_notes"] == "listed", "a /releases list skips prereleases")
 ok(check("/gh/emptylist")["status"] == "no_releases", "empty release list -> no_releases")
+r = check("/gh/list", "2.1.0-beta.1")
+ok(r["status"] == "update_available" and r["latest_version"] == "3.0.0-rc.1", "a pre-release build sees newer pre-releases in a /releases list")
+r = check("/gh/prelist", "2.0.0-alpha.2")
+ok(r["status"] == "update_available" and r["latest_version"] == "2.0.0-alpha.3" and r["download_url"].endswith("alpha.3-alpha-macOS.dmg") if not updater.platform_compat.is_windows() else True, "alpha build picks the highest pre-release (not list order), drafts ignored")
+ok(check("/gh/prelist", "2.0.0-alpha.3")["status"] == "up_to_date", "alpha.3 is up to date against alpha.3")
+ok(check("/gh/prelist", "2.0.0")["status"] == "no_releases", "a stable build never gets offered pre-releases")
+ok(updater.is_prerelease_version("2.0.0-alpha.3") and not updater.is_prerelease_version("2.0.0") and not updater.is_prerelease_version("x"), "is_prerelease_version")
+seen = []
+real_get2 = updater.fetch_json
+updater.fetch_json = lambda url, allow_private=False: (seen.append(url), [])[1]
+updater.check_for_update("", "2.0.0-alpha.2"); updater.check_for_update("", "2.0.0")
+ok(seen == [updater.PRERELEASE_FEED_URL, updater.DEFAULT_FEED_URL], "default feed: pre-release builds read /releases, stable builds /releases/latest")
+updater.fetch_json = real_get2
 r = check("/gh/ratelimit")
 ok(r["status"] == "error" and "limiting" in r["message"], "rate limit -> friendly message")
 section("private repo / nothing published (404)")
