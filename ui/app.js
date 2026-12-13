@@ -289,7 +289,7 @@
     const toggle = el('button', 'btn btn-success toggle-btn');
     const restart = el('button', 'btn btn-secondary restart-btn', 'Restart');
     const edit = el('button', 'btn btn-secondary edit-btn', 'Edit');
-    const adopt = el('button', 'btn btn-adopt adopt-btn', 'Adopt in Protect');
+    const adopt = el('button', 'btn btn-adopt adopt-btn', 'Checking Protect\u2026');
     adopt.title = 'Add this camera to UniFi Protect by its IP address and ONVIF port';
     const remove = el('button', 'btn btn-danger remove-btn', 'Remove');
     [toggle, restart, edit, adopt, remove].forEach((b) => { b.type = 'button'; });
@@ -357,11 +357,174 @@
     }
   }
 
-  // One-click "Adopt in Protect": adds the running camera to UniFi Protect by ip:onvif_port.
+  // ---------- Adopt flow: Checking Protect… -> Adopting… -> Verifying… Ns -> ✓ In Protect (or Not confirmed yet) ----------
+  // The pure part (between the markers) is unit-tested with node by tests/test_unifi_adopt_verifying.py.
+  /* adopt-flow:begin */
+  const VERIFY_MS = 45000;       // how long "Verifying… Ns" waits for Protect to confirm an adoption
+  const RECHECK_MS = 15000;      // "Check again" after a timeout
+  const VERIFY_POLL_MS = 3000;   // /api/unifi/adoption-status?refresh=1 cadence while verifying
+  const FLASH_MS = 1600;         // brief success flash once Protect confirms
+  const ADOPT_BUSY_PHASES = { adopting: true, verifying: true };
+  const ADOPTION_VIEW = {
+    adopted: ['\u2713 In Protect', 'adopt-in'],
+    adopted_offline: ['In Protect \u00B7 Offline', 'adopt-offline'],
+    pending: ['Needs Adoption', 'adopt-needed'],
+    not_adopted: ['Adopt in Protect', 'adopt-needed'],
+    unknown: ['Adopt in Protect', 'adopt-unknown'],
+  };
+  const TIMEOUT_TITLE = 'Protect has not confirmed this camera yet. It can take up to a minute. ' +
+    'Check Protect\u2019s device list before adopting again. Click to check again.';
+
+  // No double submits: clicks do nothing while a camera is Adopting… or Verifying….
+  function adoptClickAllowed(flow, now) {
+    if (!flow) return true;
+    if (flow.phase === 'verifying' && now >= flow.until) return true;   // countdown over: "Check again"
+    return !ADOPT_BUSY_PHASES[flow.phase];
+  }
+
+  function adoptStateTitle(info) {
+    const name = info.protect_name ? ' as \u201C' + info.protect_name + '\u201D' : '';
+    return {
+      adopted: 'In UniFi Protect' + name + ' and connected. Click to adopt it again.',
+      adopted_offline: 'In UniFi Protect' + name + ', but Protect shows it disconnected. Click to adopt it again.',
+      pending: 'Protect has discovered this camera but it is not adopted yet. Click to adopt it by IP and ONVIF port.',
+      not_adopted: 'Not in UniFi Protect yet. Click to add it by its IP address and ONVIF port.',
+      unknown: (info.reason || 'Adoption status unknown.') + ' Click to adopt it anyway.',
+    }[info.state] || '';
+  }
+
+  // What a card's Adopt button shows. info: this camera's adoption row; flow: its adopt flow (or undefined);
+  // loaded: whether Protect has answered for this camera yet. Returns {key, label, cls, busy, spinner, progress, title}.
+  function adoptView(info, flow, now, loaded) {
+    const v = (key, label, cls, busy, spinner, progress, title) => ({ key, label, cls, busy, spinner, progress, title });
+    if (flow && flow.phase === 'adopting') {
+      return v('adopting', 'Adopting\u2026', 'adopt-busy', true, true, null, 'Sending the camera to UniFi Protect\u2026');
+    }
+    if (flow && flow.phase === 'verifying' && now < flow.until) {
+      const total = Math.max(1, flow.until - flow.started);
+      const left = flow.until - now;
+      return v('verifying', 'Verifying\u2026 ' + Math.ceil(left / 1000) + 's', 'adopt-busy', true, true,
+        Math.max(0, Math.min(1, left / total)),
+        'Waiting for UniFi Protect to confirm the camera. This can take up to a minute; no need to click Adopt again.');
+    }
+    if (flow && (flow.phase === 'timeout' || flow.phase === 'verifying')) {
+      return v('timeout', 'Not confirmed yet \u00B7 Check again', 'adopt-timeout', false, false, null, TIMEOUT_TITLE);
+    }
+    if (flow && flow.phase === 'success' && now < flow.until) {
+      return v('success', ADOPTION_VIEW.adopted[0], 'adopt-in adopt-flash', false, false, null, adoptStateTitle({ state: 'adopted' }));
+    }
+    if (!loaded) {
+      return v('checking', 'Checking Protect\u2026', 'adopt-checking', true, true, null, 'Asking UniFi Protect whether it already has this camera\u2026');
+    }
+    const state = ADOPTION_VIEW[info && info.state] ? info.state : 'unknown';
+    const [label, cls] = ADOPTION_VIEW[state];
+    return v(state, label, cls, false, false, null, adoptStateTitle(Object.assign({}, info, { state })));
+  }
+  /* adopt-flow:end */
+
+  // Per-camera adopt flows survive card re-renders and the 30 s status poll (id -> {phase, started, until, rechecked}).
+  const adoptFlows = {};
+  let adoptAll = null;          // {ids, started, until} while "Adopt Running Cameras" verifies
+  let adoptAllPosting = false;
+  let adoptTicker = 0;
+  let adoptPollAt = 0;
+  let adoptionFailed = false;
+
+  function adoptionLoaded(cam) {
+    if (adoptionFailed) return true;   // could not ask Protect: fall back to "Adopt in Protect" (unknown)
+    if (!adoption) return false;
+    if (!adoption.cameras) return true;
+    return !!adoption.cameras[cam.id];
+  }
+
+  function adoptRow(id) { return adoption && adoption.cameras && adoption.cameras[id]; }
+  function inProtect(id) { const r = adoptRow(id); return !!r && (r.state === 'adopted' || r.state === 'adopted_offline'); }
+
+  function ensureAdoptTicker() { if (!adoptTicker) adoptTicker = setInterval(adoptTick, 1000); }
+
+  function startVerifying(id, ms) {
+    const now = Date.now();
+    adoptFlows[id] = { phase: 'verifying', started: now, until: now + ms, rechecked: ms !== VERIFY_MS };
+    adoptPollAt = 0;
+    ensureAdoptTicker();
+  }
+
+  // Move flows along from the latest Protect status (no network here).
+  function reconcileAdoptFlows(now) {
+    Object.keys(adoptFlows).forEach((id) => {
+      const flow = adoptFlows[id];
+      const cam = (state.cameras || []).find((c) => c.id === id);
+      if (!cam || cam.state !== 'running') { delete adoptFlows[id]; return; }
+      const row = adoptRow(id);
+      if (flow.phase === 'verifying' || flow.phase === 'timeout') {
+        if (row && row.state === 'adopted') {
+          adoptFlows[id] = { phase: 'success', started: now, until: now + FLASH_MS };
+          toast('Adopted in UniFi Protect \u00B7 ' + cam.name);
+        }
+        else if (row && row.state === 'adopted_offline') delete adoptFlows[id];   // amber "In Protect · Offline"
+        else if (flow.phase === 'verifying' && now >= flow.until) {
+          if (flow.rechecked) {
+            delete adoptFlows[id];   // second miss: offer Adopt again
+            toast(cam.name + ': Protect still has not confirmed it. Check Protect\u2019s device list before adopting again.', 'error');
+          } else {
+            flow.phase = 'timeout';
+          }
+        }
+      } else if (flow.phase === 'success' && now >= flow.until) {
+        delete adoptFlows[id];
+      }
+    });
+    if (adoptAll && (now >= adoptAll.until || adoptAll.ids.every(inProtect))) adoptAll = null;
+  }
+
+  function adoptTick() {
+    const now = Date.now();
+    const verifying = Object.keys(adoptFlows).some((id) => adoptFlows[id].phase === 'verifying') || !!adoptAll;
+    if (verifying && now - adoptPollAt >= VERIFY_POLL_MS) { adoptPollAt = now; loadAdoption(true); }
+    applyAdoption();
+    if (!Object.keys(adoptFlows).length && !adoptAll && !adoptAllPosting) { clearInterval(adoptTicker); adoptTicker = 0; }
+  }
+
+  // Spinner + label + thin progress bar inside a button; built once so the spinner never restarts on a tick.
+  function adoptParts(button) {
+    let label = button.querySelector(':scope > .adopt-label');
+    if (!label) {
+      button.textContent = '';
+      const progress = el('span', 'adopt-progress');
+      progress.append(el('i'));
+      label = el('span', 'adopt-label');
+      button.append(el('span', 'adopt-spin'), label, progress);
+    }
+    return { spin: button.querySelector(':scope > .adopt-spin'), label, progress: button.querySelector(':scope > .adopt-progress') };
+  }
+
+  function paintAdoptButton(button, view) {
+    const parts = adoptParts(button);
+    parts.spin.hidden = !view.spinner;
+    parts.label.textContent = view.label;
+    parts.progress.hidden = view.progress === null;
+    if (view.progress !== null) parts.progress.firstChild.style.width = (view.progress * 100).toFixed(1) + '%';
+    button.disabled = view.busy;
+    button.setAttribute('aria-busy', view.busy ? 'true' : 'false');
+    button.title = view.title;
+    button.setAttribute('aria-label', view.label + '. ' + view.title);
+  }
+
+  // One-click "Adopt in Protect": adds the running camera to UniFi Protect by ip:onvif_port, then verifies it.
   async function adoptCamera(cam, button) {
+    const flow = adoptFlows[cam.id];
+    if (!adoptClickAllowed(flow, Date.now())) return;   // already Adopting… / Verifying…: ignore the click
+    if (flow && (flow.phase === 'timeout' || flow.phase === 'verifying')) {   // "Not confirmed yet · Check again"
+      startVerifying(cam.id, RECHECK_MS);
+      applyAdoption();
+      return;
+    }
+    if (!adoptionLoaded(cam)) return;   // still "Checking Protect…"
     if (button && button.dataset.adoption === 'adopted' &&
         !confirm(cam.name + ' is already in UniFi Protect. Adopt it again?')) return;
-    if (button) { button.disabled = true; button.dataset.label = button.textContent; button.textContent = 'Adopting…'; }
+    adoptFlows[cam.id] = { phase: 'adopting', started: Date.now(), until: 0 };
+    applyAdoption();
+    let sent = false;
     try {
       const result = await api('/api/cameras/' + cam.id + '/adopt-unifi', { method: 'POST' });
       if (result.needs_login) {
@@ -372,14 +535,16 @@
       } else if (!result.ok) {
         toast(result.message, 'error');
       } else {
-        toast(result.already_adopted ? 'Already in UniFi Protect' : 'Adopted in UniFi Protect');
+        sent = true;
+        toast(result.already_adopted ? 'Already in UniFi Protect' : 'Sent to UniFi Protect \u00B7 verifying\u2026');
       }
     } catch (err) {
       toast(err.message || String(err), 'error');
-    } finally {
-      if (button) { button.disabled = false; button.textContent = button.dataset.label || 'Adopt in Protect'; }
-      loadAdoption(true);   // show the new Protect state right away
     }
+    if (sent) startVerifying(cam.id, VERIFY_MS);
+    else delete adoptFlows[cam.id];   // error: Adopt is clickable again
+    applyAdoption();
+    if (sent) loadAdoption(true);   // first check right away; then every 3 s
   }
 
 
@@ -388,14 +553,7 @@
   let adoption = null;
   let adoptionAt = 0;
   let adoptionBusy = false;
-  const ADOPTION_CLASSES = ['adopt-in', 'adopt-offline', 'adopt-needed', 'adopt-unknown'];
-  const ADOPTION_VIEW = {
-    adopted: ['\u2713 In Protect', 'adopt-in'],
-    adopted_offline: ['In Protect \u00B7 Offline', 'adopt-offline'],
-    pending: ['Needs Adoption', 'adopt-needed'],
-    not_adopted: ['Adopt in Protect', 'adopt-needed'],
-    unknown: ['Adopt in Protect', 'adopt-unknown'],
-  };
+  const ADOPTION_CLASSES = ['adopt-in', 'adopt-offline', 'adopt-needed', 'adopt-unknown', 'adopt-checking', 'adopt-busy', 'adopt-timeout', 'adopt-flash'];
 
   async function loadAdoption(force) {
     const missing = (state.cameras || []).some((c) => c.state === 'running' && !(adoption && adoption.cameras && adoption.cameras[c.id]));
@@ -405,8 +563,9 @@
     adoptionAt = Date.now();
     try {
       adoption = await api('/api/unifi/adoption-status' + (force ? '?refresh=1' : ''));
+      adoptionFailed = false;
     } catch (err) {
-      /* keep the last known state; the next poll tries again */
+      if (!adoption) adoptionFailed = true;   // keep the last known state; the next poll tries again
     } finally {
       adoptionBusy = false;
     }
@@ -416,28 +575,19 @@
   function adoptionFor(cam) {
     const row = adoption && adoption.cameras && adoption.cameras[cam.id];
     if (row && ADOPTION_VIEW[row.state]) return row;
-    if (!adoption) return { state: 'unknown', reason: 'Checking UniFi Protect\u2026' };
+    if (!adoption) return { state: 'unknown', reason: adoptionFailed ? 'Could not ask UniFi Protect.' : 'Checking UniFi Protect\u2026' };
     return { state: 'unknown', reason: adoption.reason || 'Adoption status is not known yet.' };
   }
 
   function applyAdoptButton(button, cam) {
-    if (!button || button.disabled) return;   // mid-adopt: leave "Adopting…" alone
+    if (!button) return;
     const info = adoptionFor(cam);
-    const [label, cls] = ADOPTION_VIEW[info.state];
-    const name = info.protect_name ? ' as \u201C' + info.protect_name + '\u201D' : '';
-    const titles = {
-      adopted: 'In UniFi Protect' + name + ' and connected. Click to adopt it again.',
-      adopted_offline: 'In UniFi Protect' + name + ', but Protect shows it disconnected. Click to adopt it again.',
-      pending: 'Protect has discovered this camera but it is not adopted yet. Click to adopt it by IP and ONVIF port.',
-      not_adopted: 'Not in UniFi Protect yet. Click to add it by its IP address and ONVIF port.',
-      unknown: (info.reason || 'Adoption status unknown.') + ' Click to adopt it anyway.',
-    };
+    const view = adoptView(info, adoptFlows[cam.id], Date.now(), adoptionLoaded(cam));
     button.classList.remove(...ADOPTION_CLASSES);
-    button.classList.add(cls);
+    view.cls.split(' ').forEach((c) => button.classList.add(c));
     button.dataset.adoption = info.state;
-    button.textContent = label;
-    button.title = titles[info.state];
-    button.setAttribute('aria-label', label + '. ' + titles[info.state]);
+    button.dataset.flow = view.key;
+    paintAdoptButton(button, view);
   }
 
   function applyProtectBadge(badge, cam) {
@@ -452,15 +602,25 @@
   }
 
   function applyAdoption() {
+    const now = Date.now();
+    reconcileAdoptFlows(now);
     $$('#cameraGrid .card').forEach((card) => {
       const cam = (state.cameras || []).find((c) => c.id === card.dataset.id);
       if (cam) { applyAdoptButton($('.adopt-btn', card), cam); applyProtectBadge($('.protect-badge', card), cam); }
     });
     const all = $('#unifiAdoptAll');
-    if (all && !all.disabled) {
-      all.textContent = adoption && adoption.ok && adoption.total
+    if (!all || adoptAllPosting) return;
+    if (adoptAll) {
+      const done = adoptAll.ids.filter(inProtect).length;
+      const left = Math.max(0, adoptAll.until - now);
+      paintAdoptButton(all, { label: 'Verifying ' + done + ' of ' + adoptAll.ids.length + '\u2026 ' + Math.ceil(left / 1000) + 's',
+        busy: true, spinner: true, progress: left / Math.max(1, adoptAll.until - adoptAll.started),
+        title: 'Waiting for UniFi Protect to confirm the cameras. This can take up to a minute.' });
+    } else {
+      paintAdoptButton(all, { label: adoption && adoption.ok && adoption.total
         ? 'Adopt Running Cameras (' + adoption.adopted + ' of ' + adoption.total + ' in Protect)'
-        : 'Adopt Running Cameras';
+        : 'Adopt Running Cameras', busy: false, spinner: false, progress: null,
+        title: 'Add every running camera to UniFi Protect by its IP address and ONVIF port' });
     }
   }
 
@@ -1283,13 +1443,19 @@
 
   async function adoptAllUnifi() {
     const button = $('#unifiAdoptAll');
-    button.disabled = true;
-    const original = button.textContent;
-    button.textContent = 'Adopting…';
+    if (adoptAllPosting || adoptAll) return;   // no double submits while Adopting… / Verifying N of M…
+    const targets = (state.cameras || []).filter((c) => c.state === 'running' && !inProtect(c.id) &&
+      adoptClickAllowed(adoptFlows[c.id], Date.now())).map((c) => c.id);
+    adoptAllPosting = true;
+    ensureAdoptTicker();
+    targets.forEach((id) => { adoptFlows[id] = { phase: 'adopting', started: Date.now(), until: 0 }; });
+    applyAdoption();
+    paintAdoptButton(button, { label: 'Adopting\u2026', busy: true, spinner: true, progress: null, title: 'Sending running cameras to UniFi Protect\u2026' });
     const banner = $('#unifiResult');
     banner.textContent = 'Adopting running cameras in UniFi Protect…';
     banner.className = 'banner pending';
     banner.hidden = false;
+    let sent = false;
     try {
       if (unifiDirty || $('#unifiPassword').value || $('#unifiKey').value) {
         await api('/api/unifi/save', { method: 'POST', body: unifiBody() });   // use what was just typed
@@ -1300,14 +1466,22 @@
       }
       const result = await api('/api/unifi/adopt-all', { method: 'POST' });
       showUnifiResult(result.message, result.ok, result.results);
-      if (result.ok) toast(result.adopted ? 'Adopted in UniFi Protect' : 'Already in UniFi Protect');
+      sent = !!(result.ok || result.adopted);
+      if (result.ok) toast(result.adopted ? 'Sent to UniFi Protect \u00B7 verifying\u2026' : 'Already in UniFi Protect');
     } catch (err) {
       showUnifiResult(err.message, false);
     } finally {
-      button.disabled = false;
-      button.textContent = original;
+      adoptAllPosting = false;
+      const now = Date.now();
+      if (sent && targets.length) {
+        targets.forEach((id) => startVerifying(id, VERIFY_MS));
+        adoptAll = { ids: targets, started: now, until: now + VERIFY_MS };
+      } else {
+        targets.forEach((id) => { if (adoptFlows[id] && adoptFlows[id].phase === 'adopting') delete adoptFlows[id]; });
+      }
+      applyAdoption();
       refresh();
-      if (button.id === 'unifiAdoptAll') loadAdoption(true);
+      loadAdoption(true);
     }
   }
 

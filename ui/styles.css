@@ -361,6 +361,31 @@ h2 { font-size: 16px; font-weight: 650; margin: 0 0 14px; }
 .adopt-btn.adopt-needed:hover, .adopt-btn.adopt-needed:disabled { animation: none; }
 @keyframes adopt-pulse { 0%, 100% { box-shadow: 0 0 0 0 var(--adopt-glow); } 50% { box-shadow: 0 0 0 4px transparent, 0 0 12px var(--adopt-glow); } }
 @media (prefers-reduced-motion: reduce) { .adopt-btn.adopt-needed { animation: none; } }
+/* Adopt flow: "Checking Protect…" / "Adopting…" / "Verifying… Ns" (spinner + thin countdown bar) / "Not confirmed yet" */
+.adopt-btn, #unifiAdoptAll { display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
+.adopt-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adopt-spin { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent;
+  opacity: 0.8; animation: adopt-spin 0.8s linear infinite; }
+.adopt-spin[hidden], .adopt-progress[hidden] { display: none; }
+@keyframes adopt-spin { to { transform: rotate(360deg); } }
+.adopt-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: color-mix(in srgb, currentColor 14%, transparent); pointer-events: none; }
+.adopt-progress > i { display: block; height: 100%; width: 100%; background: currentColor; opacity: 0.7; transition: width 1s linear; }
+/* Busy states stay readable (not the faded :disabled look) and say "wait", not "broken" */
+.adopt-btn[aria-busy="true"]:disabled, #unifiAdoptAll[aria-busy="true"]:disabled { opacity: 1; filter: none; cursor: progress; }
+.adopt-btn.adopt-checking, .adopt-btn.adopt-checking:disabled { background: transparent; border-color: var(--border-strong); color: var(--text-2); }
+.adopt-btn.adopt-busy:disabled { background: var(--adopt-soft); border-color: var(--adopt-border); color: var(--adopt); }
+.adopt-btn.adopt-checking::after, .adopt-btn.adopt-busy::after, .adopt-btn.adopt-timeout::after,
+#unifiAdoptAll[aria-busy="true"]::after { display: none; }
+.adopt-btn.adopt-timeout { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 45%, transparent); color: var(--warn); border-style: dashed; }
+.adopt-btn.adopt-timeout:hover:not(:disabled) { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn) 35%, transparent); }
+.adopt-btn.adopt-flash { animation: adopt-flash 1.2s ease-out 1; }
+@keyframes adopt-flash { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 55%, transparent); background: color-mix(in srgb, var(--success) 30%, transparent); }
+  100% { box-shadow: 0 0 0 8px transparent; } }
+@media (prefers-reduced-motion: reduce) {
+  .adopt-spin { display: none; animation: none; }
+  .adopt-flash, .adopt-btn.adopt-flash { animation: none; }
+  .adopt-progress > i { transition: none; }
+}
 .adopt-results { list-style: none; margin: 8px 0 0; padding: 0; font-weight: 400; }
 .adopt-results li { margin: 2px 0; }
 
