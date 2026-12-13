@@ -126,6 +126,21 @@ xattr -dr com.apple.quarantine /Applications/Browser2ONVIF.app
 
 You only need to do this once; in-app updates keep working afterwards.
 
+### Screen Recording "not granted" after updating (macOS alpha)
+
+After updating an alpha build, App Window / Display cameras may report **"Screen Recording permission is not granted"** even though Browser2ONVIF is already toggled on in System Settings. Alpha builds are ad-hoc signed (not yet signed with an Apple Developer ID certificate), so each update gets a new code signature. macOS keeps the Screen Recording toggle tied to the old build's signature, and toggling it off and back on does not refresh it. To fix:
+
+1. Quit Browser2ONVIF.
+2. Open **System Settings → Privacy & Security → Screen & System Audio Recording**, select **Browser2ONVIF**, and click the **−** (minus) button to remove the stale entry (don't just toggle it off). Or run:
+
+   ```bash
+   tccutil reset ScreenCapture com.browser2onvif.app
+   ```
+
+3. Reopen Browser2ONVIF and grant Screen Recording again (or click **+** and add `/Applications/Browser2ONVIF.app`), then quit and reopen once more if macOS asks.
+
+Webpage cameras don't need Screen Recording. Once builds are signed with an Apple Developer ID certificate, macOS will keep this permission across updates automatically.
+
 ## Building from Source
 
 1. Build the bundled ffmpeg once (about 2 minutes; downloads the pinned FFmpeg source and checks its SHA-256). It is a minimal **LGPL** build with VideoToolbox and no Homebrew dependencies:
