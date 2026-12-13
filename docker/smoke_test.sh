@@ -68,7 +68,7 @@ import json, sys
 p = json.loads(sys.argv[1])["platform"]
 assert p["docker"] is True and p["screen_capture"] is False and p["os"] == "linux", p
 PY
-if docker logs "$NAME" 2>&1 | grep -qF "$TOKEN"; then fail "the UI token appeared in the container log"; fi
+if docker logs "$NAME" 2>&1 | grep -F "$TOKEN" >/dev/null; then fail "the UI token appeared in the container log"; fi
 echo "PASS 401 without / with a wrong token, 403 for a public Host and a cross-origin POST, token never logged"
 
 echo "== non-root, chromium and ffmpeg inside the image"
@@ -102,6 +102,6 @@ echo "== graceful SIGTERM"
 docker stop -t 30 "$NAME" >/dev/null
 exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$NAME")"
 [[ "$exit_code" == "0" ]] || fail "exit code $exit_code after docker stop"
-docker logs "$NAME" 2>&1 | grep -q "shutting down" || fail "no clean shutdown in the log"
+docker logs "$NAME" 2>&1 | grep "shutting down" >/dev/null || fail "no clean shutdown in the log"
 echo "PASS clean stop (exit 0)"
 echo "SMOKE TEST PASSED"
