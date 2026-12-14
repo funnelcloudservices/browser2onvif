@@ -587,6 +587,9 @@ class CameraRuntime:
         self._helper = None
         self.onvif = None
         self._primary_ip = None
+        self.address_lost = False           # the dedicated IP vanished from its interface (alias_watchdog.py)
+        self._lost_saved = None             # (state, detail) to restore when the address returns
+        self._net_lock = threading.RLock()  # open / close of the servers vs. the address watchdog
         self.rtsp = None
         self._audio = None          # AudioPipeline while this camera's audio is captured
         self._audio_sink = None     # (pulse env, module id) for Docker / headless Linux
@@ -668,6 +671,8 @@ class CameraRuntime:
                 self.log(self.detail)
                 return
         self._stop.clear()
+        self.address_lost = False
+        self._lost_saved = None
         self.owns_alias = owns_alias
         self.alias_iface = iface
         self.advertised_ip = advertised_ip
@@ -744,8 +749,11 @@ class CameraRuntime:
                 try:
                     self._start_capture(binary, browser)
                     mode = "dedicated IP" if self.owns_alias else "shared IP"
-                    self.state = "running"
-                    self.detail = f"{self.advertised_ip} ({mode})"
+                    if self.address_lost:   # the watchdog took the camera offline: stay offline until the address is back
+                        self._lost_saved = ("running", f"{self.advertised_ip} ({mode})")
+                    else:
+                        self.state = "running"
+                        self.detail = f"{self.advertised_ip} ({mode})"
                     if not announced:
                         self.log(f"{self.name} is on the network at {self.detail}.")
                         announced = True
@@ -770,8 +778,9 @@ class CameraRuntime:
                     started_at = None
                     failures += 1
                     wait = 5 if failures < 5 else 30
-                    self.state = "error"
-                    self.detail = str(error)
+                    if not self.address_lost:
+                        self.state = "error"
+                        self.detail = str(error)
                     self.log(f"{self.name} capture stopped: {error}. Starting it again in {wait} seconds.")
                     self._shutdown_capture()
                     if self._stop.wait(wait):
@@ -790,6 +799,48 @@ class CameraRuntime:
             if self.state != "error":
                 self.state = "stopped"
                 self.detail = "Stopped"
+
+    @property
+    def stop_requested(self):
+        return self._stop.is_set()
+
+    def go_offline_for_address(self, discovery, detail):
+        """The dedicated address vanished from the interface (macOS can drop aliases on a network refresh).
+        Protect cannot reach it, so go quiet the same way as for a missing Screen Recording permission: close RTSP
+        and ONVIF and send a WS-Discovery Bye. Capture keeps running; resume_after_address_lost() reopens the
+        servers. Returns True when the camera was taken offline by this call."""
+        with self._net_lock:
+            if self._stop.is_set() or self.address_lost:
+                return False
+            self.address_lost = True
+            self._lost_saved = (self.state, self.detail)
+            self._unserve(discovery)
+            self.state = "error"
+            self.detail = detail
+            return True
+
+    def set_address_detail(self, detail):
+        with self._net_lock:
+            if self.address_lost and not self._stop.is_set():
+                self.detail = detail
+
+    def resume_after_address_lost(self, discovery):
+        """The address is back: reopen RTSP / ONVIF / discovery and restore the state. True when back online."""
+        with self._net_lock:
+            if self._stop.is_set() or not self.address_lost:
+                return False
+            try:
+                self._serve(discovery)
+            except Exception as error:   # keep it offline; the watchdog tries again on its next pass
+                self._unserve(discovery)
+                self.detail = f"Address is back, but the camera could not reopen: {error}"
+                self.log(f"{self.name}: could not reopen after the address came back: {error}")
+                return False
+            state, detail = self._lost_saved or ("running", f"{self.advertised_ip} (dedicated IP)")
+            self.address_lost = False
+            self._lost_saved = None
+            self.state, self.detail = state, detail
+            return True
 
     def _serve(self, discovery):
         """Open this camera's discovery entry, RTSP server and ONVIF server."""
@@ -846,7 +897,8 @@ class CameraRuntime:
                  "it comes back by itself once Screen Recording is allowed.")
         if not self._wait_for_permission():
             return False
-        self._serve(discovery)
+        if not self.address_lost:   # while the address is gone the watchdog reopens the servers instead
+            self._serve(discovery)
         self.log(f"{self.name}: Screen Recording is allowed now; starting capture.")
         return True
 

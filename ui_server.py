@@ -52,6 +52,7 @@ import netutil  # noqa: E402
 import nvr_integrations  # noqa: E402
 import onvif_credentials  # noqa: E402
 import overlays  # noqa: E402
+import alias_watchdog  # noqa: E402
 import auto_refresh  # noqa: E402
 import audio  # noqa: E402
 import platform_compat  # noqa: E402
@@ -1991,6 +1992,9 @@ def main(argv=None):
 
     pump_stop = threading.Event()
     threading.Thread(target=controller.state_pump, args=(pump_stop,), name="state-pump", daemon=True).start()
+    # Dedicated address watchdog: a camera's own IP can vanish from the interface (macOS network refresh).
+    address_watchdog = alias_watchdog.AliasWatchdog(lambda: controller.runtimes, controller.discovery, controller.log)
+    threading.Thread(target=address_watchdog.run, args=(pump_stop,), name="address-watchdog", daemon=True).start()
     controller.log(f"Browser2ONVIF UI ready on {host}:{port}.")
     if remote:   # the token itself is never printed or logged
         where = "from B2O_UI_TOKEN" if token_source == "B2O_UI_TOKEN" else f"saved in {token_source}"

@@ -236,18 +236,63 @@ def interface_addresses(iface):
         return _win().interface_addresses(iface)
     if _linux():
         return []
+    return _ifconfig_addresses(iface) or []
+
+
+def _ifconfig_addresses(iface):
+    """IPv4 addresses ifconfig lists for iface, or None when they cannot be read."""
     if not _is_iface(iface):
-        return []
+        return None
     try:
         out = subprocess.check_output([IFCONFIG, iface], text=True, stderr=subprocess.DEVNULL)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return []
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        return None
     found = []
     for line in out.splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[0] == "inet" and _is_ipv4(parts[1]):
             found.append(parts[1])
     return found
+
+
+def _linux_addresses(iface):
+    """IPv4 addresses 'ip -4 -o addr show dev iface' lists (read only), or None when they cannot be read."""
+    if not _is_iface(iface):
+        return None
+    try:
+        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "dev", iface], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=5)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    found = []
+    for line in out.splitlines():
+        parts = line.split()
+        if "inet" in parts and parts.index("inet") + 1 < len(parts):
+            ip = parts[parts.index("inet") + 1].split("/")[0]
+            if _is_ipv4(ip):
+                found.append(ip)
+    return found
+
+
+def current_addresses(iface):
+    """Addresses really on iface right now, or None when that cannot be read (so callers never guess)."""
+    try:
+        if _win():
+            return list(_win().interface_addresses(iface)) or None   # an adapter that lists nothing is unknown
+        if _linux():
+            return _linux_addresses(iface)
+        return _ifconfig_addresses(iface)
+    except Exception:
+        return None
+
+
+def missing_aliases(iface, addresses):
+    """The addresses (in the given order) that are not on iface. Empty when the interface cannot be read:
+    an unreadable interface is "unknown", never "everything is gone"."""
+    present = current_addresses(iface)
+    if present is None:
+        return []
+    return [ip for ip in addresses if ip not in present]
 
 
 def _all_interfaces():

@@ -44,6 +44,7 @@ Whether it's a live weather radar, flight tracker, status dashboard, or a native
 - **Hardware-Accelerated H.264:** Automatically uses Apple `h264_videotoolbox` for low CPU usage (every Apple Silicon Mac has it; the macOS ffmpeg is a minimal LGPL build without a software H.264 encoder). Windows uses NVENC / QuickSync / AMF and falls back to OpenH264 (`libx264` only in GPL development builds).
 - **Automatic ONVIF & WS-Discovery:** Broadcasts each virtual camera over UDP 3702 (with per-IP rate limiting) so UniFi Protect and other NVRs discover it automatically.
 - **Optional Dedicated LAN IPs:** Assigns each camera its own IP alias on your local subnet so multiple virtual cameras adopt cleanly side-by-side.
+- **Dedicated address watchdog:** every 30 seconds the app checks that each dedicated camera address is still on its network interface (macOS can drop extra addresses during a network refresh, for example when Wi-Fi joins the same LAN). If one disappears the camera goes offline cleanly (RTSP and ONVIF closed, WS-Discovery goodbye sent) instead of advertising an unreachable address, and the card shows *Address lost — re-adding*. The app re-adds all missing addresses of that interface in one administrator prompt, at most once every 10 minutes (an unattended Mac shows *Address lost — reopen app* until you approve the prompt or reopen the app). As soon as the address is back, by any means, the camera comes back online by itself. Only the camera addresses the app owns are touched.
 - **NVRs Tab (UniFi Protect, Blue Iris & Generic ONVIF/RTSP):** One tab with three sub-tabs for hooking your virtual cameras up to an NVR:
   - **UniFi Protect:** optional adoption check against your Protect console (credentials in the macOS Keychain, TOFU TLS pinning).
   - **Blue Iris:** log in to Blue Iris's live JSON API, automatically match your Browser2ONVIF cameras to Blue Iris cameras, store the Blue Iris password in the macOS Keychain, and copy per-camera, copy-ready Blue Iris setup details.
@@ -258,6 +259,7 @@ Browser2ONVIF includes a built-in, dependency-free update checker (`updater.py`)
 | `camera.py` & `cdp.py` | Chrome CDP & `b2o-screencap` capture runtimes and `ffmpeg` VideoToolbox pipeline |
 | `onvif_server.py`, `rtsp_server.py`, `discovery.py` | Hardened ONVIF SOAP service, RTSP streaming server, and rate-limited WS-Discovery responder |
 | `netutil.py` | Dedicated LAN IP alias management |
+| `alias_watchdog.py` | Dedicated address watchdog (detects a vanished camera IP, goes offline, re-adds once per 10 minutes, recovers) |
 | `unifi.py` | Optional UniFi Protect adoption check with macOS Keychain & TOFU TLS cert pinning |
 | `onvif_credentials.py` | ONVIF user name / password (default `admin` / `admin`, custom password in Keychain), WS-UsernameToken and HTTP Basic verification, and the "Require ONVIF authentication" policy |
 | `nvr_integrations.py` | Blue Iris JSON API client (login, camera matching, Keychain credentials) and the generic NVR connection-detail/preset generator |
