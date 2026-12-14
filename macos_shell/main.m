@@ -510,7 +510,17 @@ static void B2OSaveWindowState(NSRect frame, BOOL zoomed, BOOL fullscreen) {
     return YES;
 }
 
-#pragma mark - WKUIDelegate (alert / confirm from app.js)
+#pragma mark - WKUIDelegate (alert / confirm / file picker from app.js)
+
+// <input type="file"> (Import configuration, overlay images): WKWebView shows no picker unless the app does.
+- (void)webView:(WKWebView *)webView runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> *URLs))completionHandler {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+    completionHandler([panel runModal] == NSModalResponseOK ? panel.URLs : nil);
+}
 
 - (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message
     initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler {

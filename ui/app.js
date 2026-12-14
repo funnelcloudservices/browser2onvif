@@ -2689,6 +2689,179 @@
     }
   }
 
+  // ---------- configuration backup & restore (export, import with preview, rolling backups) ----------
+  const cfgFlow = { source: null, label: '', preview: null };
+
+  function setCfgStatus(text) { const n = $('#cfgStatus'); if (n) n.textContent = text || ''; }
+
+  function saveBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const link = el('a');
+    link.href = url;
+    link.download = filename;
+    link.hidden = true;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
+  async function exportConfig() {
+    const secrets = $('#cfgSecrets').checked;
+    if (secrets && !confirm('The file will contain your offline-alert webhook address. Keep it private. Export it?')) return;
+    const button = $('#cfgExport');
+    button.disabled = true;
+    try {
+      if (nativeMacShell()) {
+        const saved = await api('/api/config/export/save', { method: 'POST', body: { secrets } });
+        setCfgStatus('Saved to ' + saved.path);
+      } else {
+        const { blob, filename } = await apiBlob('/api/config/export' + (secrets ? '?secrets=1' : ''));
+        saveBlob(blob, filename.endsWith('.json') ? filename : 'browser2onvif-config.json');
+        setCfgStatus('Downloaded ' + filename + (secrets ? ' (includes secrets).' : ' (secrets left out).'));
+      }
+      toast('Configuration exported');
+    } catch (err) {
+      toast(err.message || String(err), 'error');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function cfgMode() {
+    const checked = document.querySelector('input[name="cfgMode"]:checked');
+    return checked ? checked.value : 'merge';
+  }
+
+  function setCfgMode(mode) {
+    document.querySelectorAll('input[name="cfgMode"]').forEach((input) => { input.checked = input.value === mode; });
+  }
+
+  async function importFilePicked() {
+    const input = $('#cfgFile');
+    const file = input.files && input.files[0];
+    input.value = '';
+    if (!file) return;
+    if (file.size > 2000000) { toast('That file is too large for a configuration.', 'error'); return; }
+    let data;
+    try {
+      data = JSON.parse(await file.text());
+    } catch (_) {
+      toast('That file is not valid JSON.', 'error');
+      return;
+    }
+    cfgFlow.source = { data };
+    cfgFlow.label = file.name;
+    setCfgMode('merge');
+    $('#cfgBackupList').hidden = true;
+    previewImport();
+  }
+
+  async function showBackups() {
+    const list = $('#cfgBackupList');
+    if (!list.hidden) { list.hidden = true; return; }
+    const data = await run(() => api('/api/config/backups'));
+    if (!data) return;
+    const rows = (data.backups || []).map((item) => {
+      const row = el('div', 'cfg-backup-row');
+      const info = el('div', 'cfg-backup-info');
+      info.append(el('div', '', item.created + (item.cameras === null ? ' — unreadable' : ' — ' + item.cameras + ' camera' + (item.cameras === 1 ? '' : 's'))));
+      info.append(el('div', 'cfg-backup-names', (item.camera_names || []).join(', ')));
+      const button = el('button', 'btn btn-secondary', 'Preview restore');
+      button.type = 'button';
+      button.disabled = item.cameras === null;
+      button.addEventListener('click', () => {
+        cfgFlow.source = { backup: item.name };
+        cfgFlow.label = 'backup from ' + item.created;
+        setCfgMode('replace');
+        previewImport();
+      });
+      row.append(info, button);
+      return row;
+    });
+    list.replaceChildren(...(rows.length ? rows : [el('div', 'setting-desc', 'No backups yet. One is kept each time you save a change.')]));
+    list.hidden = false;
+  }
+
+  function cfgSection(title, items, cls) {
+    if (!items.length) return null;
+    const box = el('div', cls || '');
+    box.append(el('h4', '', title + ' (' + items.length + ')'));
+    const ul = el('ul');
+    items.forEach((text) => ul.append(el('li', '', text)));
+    box.append(ul);
+    return box;
+  }
+
+  function cfgValue(value) {
+    if (value === undefined || value === null || value === '') return '(not set)';
+    if (value === true) return 'on';
+    if (value === false) return 'off';
+    return String(value);
+  }
+
+  function renderPreview(p) {
+    $('#cfgPreviewTitle').textContent = 'Import preview: ' + cfgFlow.label + (p.exported_at ? ' (exported ' + p.exported_at + (p.app_version ? ', app ' + p.app_version : '') + ')' : '');
+    const parts = [
+      cfgSection('Cameras added', p.added.map((c) => c.name)),
+      cfgSection('Cameras replaced', p.replaced.map((c) => c.name + ' — ' + c.changes.join(', '))),
+      cfgSection('Cameras removed', p.removed.map((c) => c.name), 'cfg-warn'),
+      cfgSection('Settings changed', p.settings_changed.map((s) => s.label + ': ' + cfgValue(s.old) + ' → ' + cfgValue(s.new))),
+      cfgSection('Address and port conflicts', p.conflicts.map((c) => c.message), 'cfg-warn'),
+      cfgSection('Skipped from the file', p.skipped.map((s) => s.name + ': ' + s.reason).concat(p.settings_skipped.map((s) => s.label + ': ' + s.reason)), 'cfg-warn'),
+      cfgSection('Notes', p.warnings, 'cfg-warn'),
+      cfgSection('Running cameras that restart', p.restart),
+      cfgSection('Running cameras that stop', p.stop, 'cfg-warn'),
+    ].filter(Boolean);
+    if (p.unchanged.length) parts.push(el('div', 'setting-desc', p.unchanged.length + ' camera' + (p.unchanged.length === 1 ? ' is' : 's are') + ' already the same.'));
+    if (!p.includes_secrets) parts.push(el('div', 'setting-desc', 'The file has no secrets: your saved webhook address and passwords stay as they are.'));
+    const nothing = !p.added.length && !p.replaced.length && !p.removed.length && !p.settings_changed.length;
+    if (nothing) parts.unshift(el('div', 'setting-desc', 'Nothing would change.'));
+    $('#cfgPreviewBody').replaceChildren(...parts);
+    $('#cfgApply').disabled = nothing;
+    $('#cfgPreview').hidden = false;
+  }
+
+  async function previewImport() {
+    if (!cfgFlow.source) return;
+    const body = Object.assign({ mode: cfgMode() }, cfgFlow.source);
+    const p = await run(() => api('/api/config/import/preview', { method: 'POST', body }));
+    if (!p) return;
+    cfgFlow.preview = p;
+    renderPreview(p);
+  }
+
+  function closePreview() {
+    cfgFlow.source = null;
+    cfgFlow.preview = null;
+    $('#cfgPreview').hidden = true;
+  }
+
+  async function applyImport() {
+    const p = cfgFlow.preview;
+    if (!p || !cfgFlow.source) return;
+    const summary = p.added.length + ' added, ' + p.replaced.length + ' replaced, ' + p.removed.length + ' removed';
+    if (!confirm('Apply this ' + (p.mode === 'replace' ? 'replace' : 'merge') + ' (' + summary + ')? Your current configuration is backed up first.')) return;
+    const body = Object.assign({ mode: p.mode, fingerprint: p.fingerprint }, cfgFlow.source);
+    const result = await run(() => api('/api/config/import/apply', { method: 'POST', body }), 'Configuration imported');
+    if (!result) return;
+    closePreview();
+    $('#cfgBackupList').hidden = true;
+    setCfgStatus('Imported. The previous configuration was saved as ' + (result.backup || 'nothing (there was none)') + '.');
+    refresh().catch(() => {});
+  }
+
+  function bindConfigBackup() {
+    if (!$('#cfgExport')) return;
+    $('#cfgExport').addEventListener('click', exportConfig);
+    $('#cfgImport').addEventListener('click', () => $('#cfgFile').click());
+    $('#cfgFile').addEventListener('change', importFilePicked);
+    $('#cfgBackups').addEventListener('click', showBackups);
+    $('#cfgCancel').addEventListener('click', closePreview);
+    $('#cfgApply').addEventListener('click', applyImport);
+    document.querySelectorAll('input[name="cfgMode"]').forEach((input) => input.addEventListener('change', previewImport));
+  }
+
   function openExternal(url) {
     // A real link click (not window.open) so the native macOS window hands https links to the default browser.
     const link = el('a');
@@ -2720,6 +2893,7 @@
   }
 
   function wireDiagnostics() {
+    bindConfigBackup();
     if (!$('#diagDownload')) return;
     $('#diagDownload').addEventListener('click', downloadDiagnostics);
     $('#diagReport').addEventListener('click', reportIssue);

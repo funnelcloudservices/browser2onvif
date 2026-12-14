@@ -349,6 +349,36 @@
             </div>
           </div>
         </div>
+        <div class="panel settings-list backup-panel" id="backupPanel">
+          <div class="setting">
+            <div>
+              <div class="setting-title">Backup &amp; restore</div>
+              <div class="setting-desc">Export your cameras and settings to a .json file, or import one with a preview before anything changes. Every time you save, a copy of the previous configuration is kept as well (the newest 10).</div>
+              <label class="check"><input id="cfgSecrets" type="checkbox"> Include secrets (the offline-alert webhook address)</label>
+              <div class="setting-desc">Off by default, so the file is safe to share. Passwords and API keys are never exported (they stay in the Keychain / Credential Manager), and neither are website sign-ins (Chrome profiles). Webpage addresses are exported as they are.</div>
+              <div id="cfgStatus" class="setting-desc diag-status" role="status" aria-live="polite"></div>
+            </div>
+            <div class="diag-actions">
+              <button type="button" id="cfgExport" class="btn btn-secondary">Export configuration (.json)</button>
+              <button type="button" id="cfgImport" class="btn btn-secondary">Import configuration&hellip;</button>
+              <button type="button" id="cfgBackups" class="btn btn-secondary">Restore a backup&hellip;</button>
+              <input id="cfgFile" type="file" accept=".json,application/json" hidden>
+            </div>
+          </div>
+          <div id="cfgBackupList" class="cfg-box" hidden></div>
+          <div id="cfgPreview" class="cfg-box" hidden>
+            <div class="setting-title" id="cfgPreviewTitle"></div>
+            <div class="cfg-modes" role="radiogroup" aria-label="Import mode">
+              <label class="check"><input type="radio" name="cfgMode" value="merge" checked> Merge: add and update cameras from the file, keep the others</label>
+              <label class="check"><input type="radio" name="cfgMode" value="replace"> Replace: the camera list becomes the file's list</label>
+            </div>
+            <div id="cfgPreviewBody" class="cfg-preview-body"></div>
+            <div class="diag-actions">
+              <button type="button" id="cfgCancel" class="btn btn-secondary">Cancel</button>
+              <button type="button" id="cfgApply" class="btn btn-success">Apply&hellip;</button>
+            </div>
+          </div>
+        </div>
         <div class="panel settings-list diagnostics-panel" id="diagnosticsPanel">
           <div class="setting">
             <div>

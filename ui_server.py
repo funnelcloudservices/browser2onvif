@@ -17,6 +17,7 @@ Docker (B2O_DOCKER=1) is the only mode that listens beyond loopback: B2O_UI_HOST
 import argparse
 import atexit
 import base64
+import copy
 import ipaddress
 import hashlib
 import hmac
@@ -48,6 +49,7 @@ import build_expiry  # noqa: E402
 import camera  # noqa: E402
 import process_guard  # noqa: E402
 import diagnostics  # noqa: E402
+import config_backup  # noqa: E402
 import discovery  # noqa: E402
 import netutil  # noqa: E402
 import nvr_integrations  # noqa: E402
@@ -390,6 +392,15 @@ class Controller:
         with self.config_lock:
             app_core.save_config(self.config)
 
+    def save_user(self):
+        """A save the user made: first copy cameras.json as it was to a rolling cameras.backup-YYYYMMDD-HHMMSS.json
+        (newest 10 kept; an identical copy is not made twice), then save. Automatic saves use save()."""
+        try:
+            config_backup.write_backup(app_core.config_path())
+        except OSError as error:   # a full disk must not block the save itself
+            self.log(f"Could not write a configuration backup ({type(error).__name__}).")
+        self.save()
+
     # ---- camera CRUD ------------------------------------------------------
     @staticmethod
     def clean_spec(body, camera_id=None):
@@ -556,7 +567,7 @@ class Controller:
         spec = self.clean_spec(body)
         with self.lock:
             self.config.setdefault("cameras", []).append(spec)
-            self.save()
+            self.save_user()
         self.log(f"Added {spec['name']}.")
         return spec
 
@@ -583,7 +594,7 @@ class Controller:
             for index, item in enumerate(cameras):
                 if item["id"] == camera_id:
                     cameras[index] = updated
-            self.save()
+            self.save_user()
         self.log(f"Saved {updated['name']}.")
         if live and auto_only:
             runtime.apply_auto_refresh(updated)   # auto-refresh settings need no restart: the stream is not touched
@@ -656,7 +667,7 @@ class Controller:
         with self.lock:
             self.config["cameras"] = [item for item in self.config["cameras"] if item["id"] != camera_id]
             self.runtimes.pop(camera_id, None)
-            self.save()
+            self.save_user()
         if self.remove_profile(camera_id):
             self.log(f"Deleted the saved browser data for {spec['name']}.")
         self.log(f"Removed {spec['name']}.")
@@ -679,6 +690,127 @@ class Controller:
             return False
         shutil.rmtree(real, ignore_errors=True)
         return not os.path.exists(real)
+
+    # ---- configuration export / import / backups ----
+    def export_config(self, include_secrets=False):
+        """(bytes, filename) of the export file. Secrets (the alerts webhook) only when asked for."""
+        with self.config_lock:
+            document = config_backup.export_config(self.config, include_secrets, updater.get_current_version())
+        self.log("Exported the configuration" + (" (with secrets)." if include_secrets else " (secrets left out)."))
+        return json.dumps(document, indent=2).encode("utf-8"), config_backup.export_filename()
+
+    def save_export(self, include_secrets=False, folder=None):
+        """Desktop web views that cannot download a blob: write the export to ~/Downloads (0600) and return its path."""
+        data, filename = self.export_config(include_secrets)
+        folder = folder or os.path.expanduser("~/Downloads")
+        if not os.path.isdir(folder):
+            folder = app_core.support_dir()
+        path = os.path.join(folder, filename)
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+        return path
+
+    @staticmethod
+    def backup_folder():
+        return os.path.dirname(app_core.config_path())
+
+    def list_backups(self):
+        return {"backups": config_backup.list_backups(self.backup_folder()), "keep": config_backup.MAX_BACKUPS}
+
+    def _import_source(self, body):
+        """(data, default mode, label) from an uploaded file ({"data": {...}}) or a backup ({"backup": name})."""
+        body = body if isinstance(body, dict) else {}
+        if body.get("backup"):
+            try:
+                return config_backup.read_backup(self.backup_folder(), body["backup"]), "replace", body["backup"]
+            except FileNotFoundError as error:
+                raise LookupError(str(error)) from None
+        data = body.get("data")
+        if isinstance(data, str):
+            if len(data) > config_backup.MAX_FILE_BYTES:
+                raise ValueError("The file is too large.")
+            try:
+                data = json.loads(data)
+            except json.JSONDecodeError:
+                raise ValueError("The file is not valid JSON.") from None
+        if data is None:
+            raise ValueError("Choose a configuration file first.")
+        return data, "merge", "the uploaded file"
+
+    def _import_plan(self, body):
+        data, default_mode, label = self._import_source(body)
+        mode = (body or {}).get("mode") or default_mode
+        parsed = config_backup.read_import(data, lambda entry, camera_id: Controller.clean_spec(entry, camera_id))
+        ports = None
+        if platform_compat.linux_runtime():   # Docker numbers ports by list position
+            ports = lambda index: (platform_compat.port_base("onvif", 8100) + index, platform_compat.port_base("rtsp", 8600) + index)
+        plan = config_backup.plan_import(self.config, parsed, mode, ports)
+        return plan, parsed, label
+
+    def _running_ids(self):
+        return {camera_id for camera_id, runtime in self.runtimes.items() if runtime and runtime.state in ACTIVE}
+
+    def import_preview(self, body):
+        """What an import / restore would change. Changes nothing."""
+        with self.lock:
+            plan, parsed, label = self._import_plan(body)
+            running = self._running_ids()
+        view = config_backup.preview_view(plan)
+        view.update({"source": parsed["source"], "label": label, "app_version": parsed["app_version"],
+                     "exported_at": parsed["exported_at"], "includes_secrets": parsed["includes_secrets"],
+                     "restart": [item["name"] for item in plan["replaced"] if item["id"] in running],
+                     "stop": [item["name"] for item in plan["removed"] if item["id"] in running]})
+        return view
+
+    def import_apply(self, body):
+        """Apply a previewed import after the user confirmed it. The fingerprint from the preview must still match
+        (nothing changed meanwhile). The current cameras.json is backed up first."""
+        expected = str((body or {}).get("fingerprint") or "")
+        with self.lock:
+            plan, parsed, label = self._import_plan(body)
+            if not expected or expected != plan["fingerprint"]:
+                raise RuntimeError("The configuration changed since the preview. Preview the import again.")
+            before = {item.get("id"): copy.deepcopy(item) for item in self.cameras()}
+            running = self._running_ids()
+            with self.config_lock:
+                backup, _created = config_backup.write_backup(app_core.config_path())
+                feed_before = (self.config.get("update_feed_url"), self.config.get("include_prereleases"))
+                self.config.clear()
+                self.config.update(plan["config"])
+                app_core.save_config(self.config)
+        if feed_before != (self.config.get("update_feed_url"), self.config.get("include_prereleases")):
+            with self.update_state_lock:
+                self.update_result = None
+        removed = [before[item["id"]] for item in plan["removed"] if item["id"] in before]
+        for spec in removed:
+            self.close_login_window(spec["id"])
+        changed = [(before[item["id"]], self.find(item["id"])) for item in plan["replaced"] if item["id"] in running]
+        stop = [spec for spec in removed if spec["id"] in running]
+        self.log(f"Imported the configuration from {label} ({plan['mode']}): {len(plan['added'])} added, "
+                 f"{len(plan['replaced'])} replaced, {len(plan['removed'])} removed, {len(plan['skipped'])} skipped. "
+                 f"Backup: {backup or 'none (there was no cameras.json yet)'}.")
+        self.background(self._after_import, stop, changed, name="import-restart")
+        return {"ok": True, "backup": backup, "added": len(plan["added"]), "replaced": len(plan["replaced"]),
+                "removed": len(plan["removed"]), "skipped": len(plan["skipped"]),
+                "restarting": [new["name"] for _old, new in changed if new], "stopping": [spec["name"] for spec in stop]}
+
+    def _after_import(self, stop, changed):
+        """Stop running cameras the import removed; restart running cameras it replaced. A change that only touches
+        the stream restarts in place (same address and ports); anything else is a clean stop and start."""
+        if stop:
+            self.stop_many(stop)
+            with self.lock:
+                for spec in stop:
+                    self.runtimes.pop(spec["id"], None)
+        for old, new in changed:
+            if not new:
+                continue
+            if self.stream_only_change(old, new):
+                self.restart(new)
+            else:
+                self.stop_many([old])
+                self.start_many([new])
 
     # ---- start / stop (same logic and port numbering as browser2onvif.py) ----
     def build_expiry(self):
@@ -840,7 +972,7 @@ class Controller:
                 item["assigned_ip"] = ip
                 changed = True
         if changed:
-            self.save()
+            self.save()   # automatic address pinning: no backup copy
         return changed
 
     def stop_many(self, specs):
@@ -912,7 +1044,7 @@ class Controller:
                 new = bool(body["open_at_login"])
                 login_changed = new != bool(self.config.get("open_at_login"))
                 self.config["open_at_login"] = new
-            self.save()
+            self.save_user()
         if login_changed:
             if platform_compat.linux_runtime():
                 self.log("Open at login does not apply here; Docker restarts the container (restart: unless-stopped).")
@@ -927,7 +1059,7 @@ class Controller:
             if merged["enabled"] and not merged["webhook_url"]:
                 raise ValueError("Add a webhook address before turning alerts on.")
             alerts.apply_settings(self.config, values)
-            self.save()
+            self.save_user()
         self.log("Saved the alert settings (alerts are " + ("on" if merged["enabled"] else "off") + ").")
         return alerts.settings_from_config(self.config)
 
@@ -958,7 +1090,7 @@ class Controller:
                     self.log(f"Could not save the UniFi API key. {message}")
                     raise RuntimeError(f"Could not save the UniFi API key. {message}")
                 self.config["unifi_api_key_saved"] = True
-            self.save()
+            self.save_user()
         self.log("Saved the UniFi console address. The password and API key stay in Keychain.")
 
     def check_unifi(self, body):
@@ -1154,7 +1286,7 @@ class Controller:
             feed_changed = ("update_feed_url" in values and values["update_feed_url"] != str(self.config.get("update_feed_url") or "")) or (
                 "include_prereleases" in values and values["include_prereleases"] != bool(self.config.get("include_prereleases")))
             updater.apply_settings(self.config, values)
-            self.save()
+            self.save_user()
         if feed_changed:
             with self.update_state_lock:
                 self.update_result = None
@@ -1471,7 +1603,7 @@ class Controller:
             self.config["onvif_username"] = username
             self.config["onvif_require_auth"] = require_auth
             self.config["onvif_password_saved"] = saved
-            self.save()
+            self.save_user()
             fresh = new_password if new_password else None
             onvif_credentials.apply_to_live(self.config, (lambda: fresh) if fresh else None)
         self.log(
@@ -1511,7 +1643,7 @@ class Controller:
                     raise RuntimeError(f"Could not remove the Blue Iris password. {message}")
                 self.config["blueiris_password_saved"] = False
             nvr_integrations.apply_settings(self.config, values)
-            self.save()
+            self.save_user()
         self.log("Saved the Blue Iris settings. The password stays in Keychain.")
         return self.blueiris_config()
 
@@ -1781,6 +1913,12 @@ class Handler(BaseHTTPRequestHandler):
             data, filename = diagnostics.build_diagnostics_zip(ctl)
             return self._send(200, data, "application/zip",
                               extra={"Content-Disposition": f'attachment; filename="{filename}"'})
+        if path == "/api/config/export":   # the export file; secrets only with ?secrets=1
+            data, filename = ctl.export_config(query.get("secrets") == ["1"])
+            return self._send(200, data, "application/json",
+                              extra={"Content-Disposition": f'attachment; filename="{filename}"'})
+        if path == "/api/config/backups":
+            return self._json(200, ctl.list_backups())
         if path == "/api/build-info":
             info = dict(ctl.build_expiry())
             info["version"] = updater.get_current_version()
@@ -1959,6 +2097,14 @@ class Handler(BaseHTTPRequestHandler):
             if platform_compat.linux_runtime():
                 raise ValueError("Use Download Diagnostics in the browser; this server has no Downloads folder.")
             return self._json(200, {"path": diagnostics.save_diagnostics_zip(ctl)})
+        if path == "/api/config/export/save":   # the native macOS window cannot download a blob: save to ~/Downloads
+            if platform_compat.linux_runtime():
+                raise ValueError("Use Export in the browser; this server has no Downloads folder.")
+            return self._json(200, {"path": ctl.save_export(bool((body or {}).get("secrets")))})
+        if path == "/api/config/import/preview":
+            return self._json(200, ctl.import_preview(body))
+        if path == "/api/config/import/apply":
+            return self._json(200, ctl.import_apply(body))
         if path == "/api/logs/clear":
             ctl.clear_logs()
             return self._json(200, {"ok": True})
