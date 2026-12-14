@@ -317,11 +317,11 @@
             <div>
               <div class="setting-title">Diagnostics &amp; Support</div>
               <div class="setting-desc">Something not working? Download a diagnostics file or open a pre-filled bug report on GitHub.</div>
-              <div class="setting-desc diag-privacy">Generated locally &mdash; nothing is ever sent automatically. LAN IPs, URLs, passwords, and usernames are scrubbed out so you can inspect the zip before sharing.</div>
+              <div class="setting-desc diag-privacy">Generated locally &mdash; nothing is ever sent automatically. The bundle has recent logs, system and camera status, and a redacted copy of your settings: passwords, tokens, API keys and URL credentials are removed and the logs are scrubbed of IPs, URLs and usernames (the settings copy keeps camera names, ports and LAN IPs). It is meant to be safe to attach to a GitHub issue, but please review it first.</div>
               <div id="diagStatus" class="setting-desc diag-status" role="status" aria-live="polite"></div>
             </div>
             <div class="diag-actions">
-              <button type="button" id="diagDownload" class="btn btn-secondary">Download Diagnostics (.zip)</button>
+              <button type="button" id="diagDownload" class="btn btn-secondary">Download Diagnostics Bundle (.zip)</button>
               <button type="button" id="diagReport" class="btn btn-secondary">Report Issue on GitHub</button>
             </div>
           </div>

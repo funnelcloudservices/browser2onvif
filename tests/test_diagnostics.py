@@ -5,6 +5,7 @@ Runs anywhere (no Mac, no Docker, no cameras needed):
 
     python3 tests/test_diagnostics.py        # or: python3 -m unittest -v tests/test_diagnostics.py
 """
+import unittest.mock
 import http.client, io, json, os, re, subprocess, sys, tempfile, threading, unittest, zipfile
 from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -187,8 +188,8 @@ class DiagnosticsDataTests(unittest.TestCase):
         self.assertRegex(filename, r"^browser2onvif-diagnostics-\d{8}-\d{6}\.zip$")
         archive = zipfile.ZipFile(io.BytesIO(data))
         self.assertIsNone(archive.testzip())
-        self.assertEqual(sorted(archive.namelist()), ["README.txt", "logs.txt", "system.json"])
-        texts = {name: archive.read(name).decode("utf-8") for name in archive.namelist()}
+        self.assertEqual(sorted(archive.namelist()), ["README.txt", "config.json", "logs.txt", "system.json"])
+        texts = {name: archive.read(name).decode("utf-8") for name in archive.namelist() if name != "config.json"}
         report = json.loads(texts["system.json"])
         self.assertEqual(sorted(report["cameras"]), ["cam_1", "cam_2"])
         self.assertEqual(report["cameras"]["cam_1"]["source_type"], "webpage")
@@ -208,9 +209,8 @@ class DiagnosticsDataTests(unittest.TestCase):
                                     .replace(report["python_version"], "").replace(report["app_version"], "").replace(report["os_release"], "")
                                     .replace(report["ffmpeg_version"] or "-", "")))
         self.assertIn("cam_1: encoding with h264_videotoolbox.", texts["logs.txt"])
-        self.assertLessEqual(len(texts["logs.txt"].splitlines()), diagnostics.LOG_LINES)
         self.assertIn("hostname-check", texts["logs.txt"])
-        self.assertNotIn("line 50\n", texts["logs.txt"])
+        self.assertIn("line 0\n", texts["logs.txt"])   # far below the ~5 MB cap: the whole log is included
 
     def test_cameras_json_untouched(self):
         before = os.path.exists(app_core.config_path())
@@ -287,8 +287,11 @@ class DiagnosticsHttpTests(unittest.TestCase):
                          r'^attachment; filename="browser2onvif-diagnostics-\d{8}-\d{6}\.zip"$')
         self.assertEqual(response.getheader("Cache-Control"), "no-store")
         archive = zipfile.ZipFile(io.BytesIO(body))
-        self.assertEqual(sorted(archive.namelist()), ["README.txt", "logs.txt", "system.json"])
-        joined = "".join(archive.read(n).decode() for n in archive.namelist())
+        self.assertEqual(sorted(archive.namelist()), ["README.txt", "config.json", "logs.txt", "system.json"])
+        joined = "".join(archive.read(n).decode() for n in archive.namelist() if n != "config.json")
+        config = json.loads(archive.read("config.json"))
+        self.assertEqual(config["cameras"][0]["name"], "Front Porch Cam")
+        self.assertNotIn("hunter2", json.dumps(config))
         for secret in SECRETS + ["Front Porch", "cams.example.org"]:
             self.assertNotIn(secret, joined)
 
@@ -350,8 +353,8 @@ class UiAndPackagingTests(unittest.TestCase):
 
     def test_ui_wiring(self):
         html, js, css = self.read("ui", "index.html"), self.read("ui", "app.js"), self.read("ui", "styles.css")
-        for needle in ("Diagnostics &amp; Support", 'id="diagDownload"', 'id="diagReport"', "Download Diagnostics (.zip)",
-                       "Report Issue on GitHub", "nothing is ever sent automatically", "scrubbed out so you can inspect the zip"):
+        for needle in ("Diagnostics &amp; Support", 'id="diagDownload"', 'id="diagReport"', "Download Diagnostics Bundle (.zip)",
+                       "Report Issue on GitHub", "nothing is ever sent automatically", "safe to attach to a GitHub issue, but please review it first"):
             self.assertIn(needle, html)
         for needle in ("/api/diagnostics/export", "/api/diagnostics'", "X-Auth-Token", "noopener noreferrer", "wireDiagnostics()"):
             self.assertIn(needle, js)
@@ -371,6 +374,199 @@ class UiAndPackagingTests(unittest.TestCase):
     def test_app_js_syntax(self):
         self.assertEqual(subprocess.run(["node", "--check", os.path.join(ROOT, "ui", "app.js")], capture_output=True).returncode, 0)
 
+
+class RedactConfigTests(unittest.TestCase):
+    """config.json in the bundle: secrets gone at any depth, camera names / ports / LAN IPs / switches kept."""
+
+    CONFIG = {
+        "cameras": [
+            {"id": "11111111-aaaa", "name": "Front Porch Cam", "dedicated_ip": True, "assigned_ip": "10.0.0.200",
+             "url": "https://admin:hunter2@cams.example.org:8443/live/view?token=abc123&x=1#frag", "headless": True,
+             "fps": 15, "width": 1920, "audio": True, "audio_gain_db": -3.5,
+             "auto_refresh": {"crash": True, "frozen_minutes": 10},
+             "overlays": [{"type": "text", "text": "Neelee's office"}]},
+            {"id": "22222222-bbbb", "name": "Garage Window", "source_type": "window", "window_title": "Quarterly Budget - asmith",
+             "app_name": "Numbers", "notes": "mail me at user@example.com from /Users/asmith/x via 8.8.8.8 or 10.0.0.67"},
+        ],
+        "unifi_host": "10.0.0.205", "unifi_username": "protect-admin", "unifi_password": "supersecret",
+        "unifi_api_key": "k-123456", "unifi_api_key_saved": True, "unifi_password_saved": True,
+        "blueiris_host": "nvr.example.org:81", "blueiris_user": "bi-user", "onvif_username": "camadmin",
+        "onvif_require_auth": False, "onvif_password_saved": False, "update_feed_url": "https://u:p@feeds.example.org/u.json?sig=zzz",
+        "open_at_login": True, "start_on_open": True, "ui_token": "tok-999",
+        "nested": {"deeper": [{"Authorization": "Bearer xyz"}, {"session_cookie": "c=1"}, {"private_key": "-----BEGIN"}],
+                   "key": "raw-key", "client_secret": "s3", "PassWord": "upper", "ssh_pass": "kept-text"},
+        "public_host": "203.0.113.77", "mac": "AA:BB:CC:DD:EE:FF", "extra": {"username": ""},
+    }
+
+    def setUp(self):
+        self.original = json.loads(json.dumps(self.CONFIG))
+        self.out = diagnostics.redact_config(self.CONFIG)
+        self.text = json.dumps(self.out)
+
+    def test_secrets_removed_at_any_depth(self):
+        for secret in ("hunter2", "abc123", "supersecret", "k-123456", "tok-999", "Bearer xyz", "c=1", "BEGIN", "raw-key",
+                       "s3\"", "upper", "zzz", "u:p@"):
+            self.assertNotIn(secret, self.text, secret)
+        self.assertEqual(self.out["unifi_password"], "[REDACTED]")
+        self.assertEqual(self.out["nested"]["deeper"][0]["Authorization"], "[REDACTED]")
+        self.assertEqual(self.out["nested"]["PassWord"], "[REDACTED]")
+
+    def test_user_names_emails_titles_and_home_dirs_masked(self):
+        for secret in ("protect-admin", "bi-user", "camadmin", "user@example.com", "asmith", "Quarterly Budget", "Neelee"):
+            self.assertNotIn(secret, self.text, secret)
+        self.assertEqual(self.out["cameras"][1]["window_title"], "[REDACTED_WINDOW_TITLE]")
+        self.assertIn("/Users/[REDACTED]/x", self.out["cameras"][1]["notes"])
+        self.assertEqual(self.out["extra"]["username"], "")
+
+    def test_urls_lose_credentials_query_and_fragment_but_keep_host_port_path(self):
+        self.assertEqual(self.out["cameras"][0]["url"], "https://cams.example.org:8443/live/view?[REDACTED]")
+        self.assertEqual(self.out["update_feed_url"], "https://feeds.example.org/u.json?[REDACTED]")
+        self.assertEqual(diagnostics.redact_config({"u": "rtsp://user:pw@8.8.8.8:554/live"})["u"], "rtsp://[REDACTED_HOST]:554/live")
+        self.assertEqual(diagnostics.redact_config({"u": "http://10.0.0.200:8100/onvif"})["u"], "http://10.0.0.200:8100/onvif")
+        self.assertEqual(diagnostics.redact_config({"u": "http://[::1"})["u"], "[REDACTED_URL]")
+        self.assertEqual(diagnostics.redact_config({"u": "see https://x.org/a?b=c now"})["u"], "see https://x.org/a?[REDACTED] now")
+
+    def test_hosts_keep_lan_ips_only(self):
+        self.assertEqual(self.out["unifi_host"], "10.0.0.205")
+        self.assertEqual(self.out["blueiris_host"], "[REDACTED_HOST]")
+        self.assertEqual(self.out["public_host"], "[REDACTED_HOST]")
+        self.assertEqual(diagnostics.redact_config({"unifi_host": "192.168.1.2:443"})["unifi_host"], "192.168.1.2:443")
+        self.assertEqual(diagnostics.redact_config({"unifi_host": "unvr.local"})["unifi_host"], "[REDACTED_HOST]")
+
+    def test_free_text_masks_public_ips_and_macs_but_keeps_lan_ips(self):
+        notes = self.out["cameras"][1]["notes"]
+        self.assertIn("[REDACTED_IP]", notes)
+        self.assertIn("10.0.0.67", notes)
+        self.assertNotIn("8.8.8.8", notes)
+        self.assertEqual(self.out["mac"], "[REDACTED_MAC]")
+
+    def test_names_ports_lan_ips_and_switches_kept(self):
+        cam = self.out["cameras"][0]
+        self.assertEqual((cam["name"], cam["id"], cam["assigned_ip"], cam["fps"], cam["width"], cam["audio_gain_db"]),
+                         ("Front Porch Cam", "11111111-aaaa", "10.0.0.200", 15, 1920, -3.5))
+        self.assertEqual(cam["auto_refresh"], {"crash": True, "frozen_minutes": 10})
+        self.assertIs(cam["dedicated_ip"], True)
+        self.assertEqual(self.out["cameras"][1]["app_name"], "Numbers")
+        for flag in ("unifi_api_key_saved", "unifi_password_saved", "open_at_login", "start_on_open"):
+            self.assertIs(self.out[flag], True, flag)
+        self.assertIs(self.out["onvif_require_auth"], False)
+
+    def test_overlays_reduced_to_summary(self):
+        self.assertNotIn("text\": \"Neelee", self.text)
+        self.assertEqual(self.out["cameras"][0]["overlays"], diagnostics.overlays.summary(self.CONFIG["cameras"][0]["overlays"]))
+
+    def test_input_untouched_idempotent_and_json(self):
+        self.assertEqual(self.CONFIG, self.original)
+        self.assertEqual(diagnostics.redact_config(self.out), self.out)
+        json.loads(self.text)
+        self.assertEqual(diagnostics.redact_config(None), {})
+        self.assertEqual(diagnostics.redact_config({"blob": b"raw"})["blob"], "[REDACTED]")
+
+    def test_labeled_config_adds_cam_labels(self):
+        labeled = diagnostics.labeled_config(self.CONFIG)
+        self.assertEqual([c["diagnostics_label"] for c in labeled["cameras"]], ["cam_1", "cam_2"])
+        self.assertNotIn("diagnostics_label", self.CONFIG["cameras"][0])
+
+
+class BundleContentTests(unittest.TestCase):
+    def setUp(self):
+        self.ctl = FakeController()
+        lost = self.ctl.runtimes["11111111-aaaa"]
+        lost.address_lost, lost.state, lost.audio_state = True, "error", "running"
+        lost.auto_refresh_info = lambda: {"count": 3, "last_reason": "crash", "last_at": 1.0}
+        self.ctl._adoption_cache = (("k",), 0.0, {"ok": True, "reason": "", "adopted": 1, "total": 1, "configured": True,
+                                                  "cameras": {"11111111-aaaa": {"state": "adopted_offline"}}})
+        write_log(["fresh line", "Front Porch Cam: address lost from 10.12.34.56"])
+
+    def bundle(self):
+        data, _name = diagnostics.build_diagnostics_zip(self.ctl)
+        archive = zipfile.ZipFile(io.BytesIO(data))
+        return {n: archive.read(n).decode("utf-8") for n in archive.namelist()}
+
+    def test_only_the_four_known_files(self):
+        self.assertEqual(sorted(self.bundle()), ["README.txt", "config.json", "logs.txt", "system.json"])
+
+    def test_system_json_runtime_build_and_protect(self):
+        report = json.loads(self.bundle()["system.json"])
+        cam = report["cameras"]["cam_1"]
+        self.assertEqual((cam["address_lost"], cam["offline"], cam["state"]), (True, True, "error"))
+        self.assertEqual(cam["auto_refresh"], {"count": 3, "last_reason": "crash"})
+        self.assertEqual((cam["audio_state"], cam["protect"]), ("running", "adopted_offline"))
+        self.assertEqual(report["cameras"]["cam_2"]["protect"], "not checked")
+        self.assertEqual(report["protect"]["adopted"], 1)
+        self.assertTrue(report["protect"]["checked"])
+        self.assertEqual(report["build"]["channel"], "alpha")
+        for key in ("app_version", "os", "os_release", "arch", "ffmpeg_version"):
+            self.assertIn(key, report)
+
+    def test_protect_not_checked_without_cache_and_never_fetches(self):
+        self.ctl._adoption_cache = None
+        self.ctl.adoption_status = mock_fail = unittest.mock.Mock(side_effect=AssertionError("must not call Protect"))
+        report = json.loads(self.bundle()["system.json"])
+        self.assertEqual(report["protect"], {"checked": False})
+        mock_fail.assert_not_called()
+
+    def test_config_json_redacted_and_labeled(self):
+        config = json.loads(self.bundle()["config.json"])
+        self.assertEqual(config["cameras"][0]["name"], "Front Porch Cam")
+        self.assertEqual(config["cameras"][0]["diagnostics_label"], "cam_1")
+        self.assertEqual(config["unifi_username"], "[REDACTED]")
+        self.assertEqual(config["cameras"][0]["url"], "https://cams.example.org/live?[REDACTED]")
+        self.assertEqual(config["cameras"][1]["window_title"], "[REDACTED_WINDOW_TITLE]")
+        for secret in ("hunter2", "abc123", "protect-admin", "asmith"):
+            self.assertNotIn(secret, json.dumps(config))
+
+    def test_readme_says_safe_but_review(self):
+        readme = self.bundle()["README.txt"]
+        for needle in ("safe to attach to a GitHub issue", "REVIEW IT FIRST", "config.json", "NOT sent anywhere", "~5 MB",
+                       "signing keys"):
+            self.assertIn(needle, readme)
+
+    def test_logs_scrubbed_and_newest_first_kept(self):
+        logs = self.bundle()["logs.txt"]
+        self.assertIn("fresh line", logs)
+        self.assertNotIn("10.12.34.56", logs)
+        self.assertNotIn("Front Porch", logs)
+
+    def test_log_tail_cap_and_rotated_backup(self):
+        path = app_core.log_path()
+        with open(path + ".1", "w", encoding="utf-8") as handle:
+            handle.write("".join(f"old {i}\n" for i in range(100)))
+        try:
+            write_log(["new a", "new b"])
+            lines = diagnostics._tail_lines(self.ctl)
+            self.assertEqual((lines[0], lines[-1]), ("old 0", "new b"))         # small: the backup comes first
+            lines = diagnostics._tail_lines(self.ctl, limit=40)
+            self.assertEqual(lines[-2:], ["new a", "new b"])
+            self.assertLessEqual(sum(len(l) + 1 for l in lines), 40)
+            self.assertNotIn("old 0", lines)
+            write_log([f"cur {i}" for i in range(50)])
+            lines = diagnostics._tail_lines(self.ctl, limit=30)
+            self.assertTrue(all(l.startswith("cur ") for l in lines))          # current log alone fills the cap
+            self.assertEqual(lines[-1], "cur 49")
+        finally:
+            os.remove(path + ".1")
+
+    def test_default_cap_is_about_five_megabytes(self):
+        self.assertEqual(diagnostics.LOG_TAIL_BYTES, 5 * 1024 * 1024)
+
+    def test_secrets_folders_never_read(self):
+        source = open(os.path.join(ROOT, "diagnostics.py"), encoding="utf-8").read().lower()
+        for banned in ("/secrets", "browser2onvif-signing", "import secret_store", "import onvif_credentials",
+                       "find-generic-password", "security find", "glob.", "os.walk", "listdir"):
+            self.assertFalse(banned in source, f"diagnostics.py must not reach {banned!r}")
+        # Only two files are ever opened: the app log (and its .1 backup) for reading, and the saved zip for writing.
+        self.assertEqual(source.count(" open("), 1)
+        self.assertEqual(source.count("os.open("), 1)
+
+    def test_cameras_json_never_written(self):
+        path = app_core.config_path()
+        existed = os.path.exists(path)
+        before = open(path, "rb").read() if existed else None
+        self.bundle()
+        self.assertEqual(os.path.exists(path), existed)
+        if existed:
+            self.assertEqual(open(path, "rb").read(), before)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -16,17 +16,17 @@ import socket
 import subprocess
 import time
 import zipfile
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import app_core
 import camera
+import copy
 import overlays
 import platform_compat
 import updater
 
 ISSUES_URL = f"https://github.com/{updater.REPO}/issues/new"
-LOG_LINES = 300
-LOG_TAIL_BYTES = 256 * 1024
+LOG_TAIL_BYTES = 5 * 1024 * 1024   # the newest ~5 MB of browser2onvif.log (+ its .1 backup when the log just rotated)
 PROCESS_START = time.monotonic()
 KNOWN_ENCODERS = ("h264_videotoolbox", "h264_nvenc", "h264_qsv", "h264_amf", "h264_vaapi", "libx264", "libopenh264")
 
@@ -207,7 +207,7 @@ def github_issue_url(info):
         f"- FFmpeg: {info.get('ffmpeg_version') or 'not found'}",
         f"- Cameras: {info.get('camera_count', 0)} ({info.get('running_cameras', 0)} running)",
         "",
-        "_Optional: attach your scrubbed diagnostics .zip (Settings > Diagnostics & Support > Download Diagnostics). "
+        "_Optional: attach your scrubbed diagnostics .zip (Settings > Diagnostics & Support > Download Diagnostics Bundle). "
         "Please look inside it first._",
     ])
     title = "[Bug] "
@@ -239,6 +239,7 @@ def _terms(ctl):
 
 def _camera_rows(ctl, terms):
     rows = {}
+    badges, _overall = protect_badges(ctl)
     for index, spec in enumerate(ctl.cameras(), start=1):
         runtime = _runtime(ctl, spec)
         kind = camera.source_type(spec)
@@ -256,8 +257,39 @@ def _camera_rows(ctl, terms):
             "view_only": bool(spec.get("view_only")),
             "dedicated_ip": bool(spec.get("dedicated_ip", True)),
             "overlays": overlays.summary(spec.get("overlays")),   # counts and types only, never image names
+            "address_lost": bool(getattr(runtime, "address_lost", False)) if runtime else False,
+            "offline": bool(runtime is None or runtime.state != "running"),
+            "auto_refresh": _auto_refresh_row(runtime),
+            "audio": bool(spec.get("audio")),
+            "audio_state": str(getattr(runtime, "audio_state", "") or "") if runtime else "",
+            "protect": badges.get(spec.get("id"), "not checked"),
         }
     return rows
+
+
+def _auto_refresh_row(runtime):
+    try:
+        info = runtime.auto_refresh_info() if runtime is not None else {}
+    except Exception:
+        info = {}
+    return {"count": int(info.get("count") or 0), "last_reason": str(info.get("last_reason") or "")[:80]}
+
+
+def protect_badges(ctl):
+    """Protect badge per camera id from the adoption status the UI already fetched (cached). Never asks Protect:
+    the diagnostics module stays offline. 'not checked' when nothing is cached yet."""
+    cached = getattr(ctl, "_adoption_cache", None)
+    try:
+        result = cached[2] if cached else None
+    except (TypeError, IndexError):
+        result = None
+    if not isinstance(result, dict):
+        return {}, {"checked": False}
+    badges = {cid: str((row or {}).get("state", "unknown")) for cid, row in (result.get("cameras") or {}).items()}
+    overall = {"checked": True, "ok": bool(result.get("ok")), "configured": bool(result.get("configured", True)),
+               "adopted": int(result.get("adopted") or 0), "total": int(result.get("total") or 0),
+               "reason": scrub_text(result.get("reason") or "")[:200]}
+    return badges, overall
 
 
 def system_report(ctl, terms=None):
@@ -272,29 +304,177 @@ def system_report(ctl, terms=None):
     try:
         expiry = ctl.build_expiry() or {}
         info["build_channel"] = str(expiry.get("channel", ""))[:20]
+        info["build"] = {key: str(expiry.get(key) or "")[:40] for key in ("channel", "build_date", "expires_at")}
+        info["build"]["expired"] = bool(expiry.get("expired"))
     except Exception:
         info["build_channel"] = ""
+        info["build"] = {}
+    info["protect"] = protect_badges(ctl)[1]
     info["cameras"] = _camera_rows(ctl, terms)
     info["generated_at"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     return info
 
 
-def _tail_lines(ctl):
-    lines = []
+def _read_tail(path, limit):
+    """The last limit bytes of path as (text, cut): cut is True when older bytes were left out."""
+    with open(path, "rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(max(0, size - limit))
+        return handle.read().decode("utf-8", "replace"), size > limit
+
+
+def _tail_lines(ctl, limit=None):
+    """The newest ~limit bytes of the app log: the .1 backup first when the current log is shorter than that."""
+    limit = LOG_TAIL_BYTES if limit is None else limit
+    text, cut = "", False
     try:
         path = app_core.log_path()
-        with open(path, "rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            size = handle.tell()
-            handle.seek(max(0, size - LOG_TAIL_BYTES))
-            lines = handle.read().decode("utf-8", "replace").splitlines()
-            if size > LOG_TAIL_BYTES and lines:
-                lines = lines[1:]   # the first line is probably cut in half
+        try:
+            text, cut = _read_tail(path, limit)
+        except FileNotFoundError:
+            text, cut = "", False
+        remaining = limit - len(text.encode("utf-8", "replace"))
+        if remaining > 0 and not cut and os.path.exists(path + ".1"):
+            older, cut = _read_tail(path + ".1", remaining)
+            text = older + ("" if older.endswith("\n") or not older else "\n") + text
     except OSError:
-        lines = []
+        text, cut = "", False
+    lines = text.splitlines()
+    if cut and lines:
+        lines = lines[1:]   # the first line is probably cut in half
     if not lines:
         lines = list(getattr(ctl, "logs", []) or [])
-    return lines[-LOG_LINES:]
+    return lines
+
+
+# ---------------------------------------------------------------- redacted config (config.json in the zip)
+REDACTED = "[REDACTED]"
+_SECRET_KEY = re.compile(r"(?i)(password|passwd|pwd|passphrase|secret|token|api[_-]?key|apikey|(?:^|[_-])key$|^key[_-]|auth"
+                         r"|cookie|session|credential|signature|private|cert|pem|p12)")
+_USER_KEY = re.compile(r"(?i)(?:^|[_-])(user|username|login|email|e_mail|account|owner)(?:$|[_-])")
+_HOST_KEY = re.compile(r"(?i)(?:^|[_-])(host|hostname|server|console)$")
+_MASKED_KEYS = {"window_title": "[REDACTED_WINDOW_TITLE]"}
+
+
+def _ip_literal(text):
+    try:
+        return ipaddress.ip_address(str(text).strip("[]"))
+    except ValueError:
+        return None
+
+
+def _v4_net(a, b, bits):
+    return ipaddress.IPv4Network(((a << 24) | (b << 16), bits))
+
+
+# RFC 1918, loopback, link-local, CGNAT (Tailscale), "unspecified"; built from numbers so no IP literal ships in the source.
+_LAN_NETS = (_v4_net(10, 0, 8), _v4_net(172, 16, 12), _v4_net(192, 168, 16), _v4_net(127, 0, 8), _v4_net(169, 254, 16),
+             _v4_net(100, 64, 10), _v4_net(0, 0, 32),
+             ipaddress.ip_network("::1/128"), ipaddress.ip_network("fc00::/7"), ipaddress.ip_network("fe80::/10"))
+
+
+def _is_lan(address):
+    """RFC 1918 / loopback / link-local / CGNAT (Tailscale) / ULA only. Documentation and public ranges are masked."""
+    return bool(address) and any(address.version == net.version and address in net for net in _LAN_NETS)
+
+
+def _redact_host(value):
+    """Keep a LAN / loopback IP (optionally with :port); mask public IPs and every host name."""
+    text = str(value).strip()
+    if text in ("", REDACTED, "[REDACTED_HOST]"):
+        return text
+    host, port = text, ""
+    if text.count(":") == 1:
+        host, port = text.split(":")
+        port = ":" + port if port.isdigit() else ""
+    address = _ip_literal(host)
+    return text if _is_lan(address) and (port or host == text) else "[REDACTED_HOST]"
+
+
+def _redact_url(value):
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return "[REDACTED_URL]"
+    if not parts.scheme or not parts.netloc:
+        return "[REDACTED_URL]"
+    host = parts.hostname or ""
+    address = _ip_literal(host)
+    if address is not None and not _is_lan(address):
+        host = "[REDACTED_HOST]"
+    elif address is not None and address.version == 6:
+        host = f"[{host}]"
+    netloc = host + (f":{port}" if port else "")
+    query = REDACTED if (parts.query or "?" in value) else ""
+    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+
+
+_URL_IN_TEXT = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+")
+
+
+def _public_ip_repl(match):
+    address = _ip_literal(match.group(0))
+    return match.group(0) if _is_lan(address) else "[REDACTED_IP]"
+
+
+def _redact_text(text):
+    text = _URL_IN_TEXT.sub(lambda m: _redact_url(m.group(0)), text)
+    text = _HEADER.sub(lambda m: f"{m.group(1)}: {REDACTED}", text)
+    text = _ASSIGNED.sub(lambda m: f"{m.group(1)}: {REDACTED}", text)
+    for pattern, replacement in _USER_DIRS:
+        text = pattern.sub(replacement, text)
+    text = _EMAIL.sub("[REDACTED_EMAIL]", text)
+    text = _MAC.sub("[REDACTED_MAC]", text)
+    text = _IPV4.sub(_public_ip_repl, text)
+    text = _IPV6.sub(lambda m: m.group(0) if _ip_literal(m.group(0)) is None or _is_lan(_ip_literal(m.group(0)))
+                     else "[REDACTED_IP]", text)
+    return text
+
+
+def _redact(value, key=""):
+    if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
+        return value   # flags such as unifi_password_saved: true, ports, sizes
+    name = str(key)
+    if name in _MASKED_KEYS:
+        return _MASKED_KEYS[name]
+    if name and _SECRET_KEY.search(name):
+        return REDACTED
+    if name and _USER_KEY.search(name):
+        return value if value == "" else REDACTED
+    if name == "overlays" and isinstance(value, list):
+        return overlays.summary(value)   # counts and types only: overlay text and image names can be personal
+    if isinstance(value, dict):
+        return {str(k): _redact(v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact(item, key if not isinstance(item, (dict, list, tuple)) else "") for item in value]
+    if isinstance(value, str):
+        if name and _HOST_KEY.search(name):
+            return _redact_host(value)
+        return _redact_text(value)
+    return REDACTED   # anything unexpected (bytes, objects) is never written out
+
+
+def redact_config(config):
+    """A redacted deep copy of cameras.json for the diagnostics bundle. The input is never changed.
+
+    Masked: passwords, tokens, API keys, secrets, cookies and other credential-like keys (at any depth), user names and
+    e-mail addresses, window titles, overlay text, credentials and query strings in URLs, public IPs, host names that
+    are not LAN IPs, home-folder user names and MAC addresses. Kept: camera names and ids, ports, LAN IPs (assigned_ip),
+    resolution / fps and every feature switch, including the *_saved flags that say a secret exists."""
+    return _redact(copy.deepcopy(config if isinstance(config, dict) else {}))
+
+
+def labeled_config(config):
+    """redact_config() plus each camera's cam_N label (the name the scrubbed logs and system.json use)."""
+    data = redact_config(config)
+    cameras = data.get("cameras")
+    if isinstance(cameras, list):
+        for index, item in enumerate(cameras, start=1):
+            if isinstance(item, dict):
+                item["diagnostics_label"] = f"cam_{index}"
+    return data
 
 
 README = """Browser2ONVIF diagnostics
@@ -303,23 +483,33 @@ README = """Browser2ONVIF diagnostics
 Generated: {when}
 
 What this is
-  A small report to help debug a problem. It was generated locally on this computer and it was NOT sent anywhere.
-  Browser2ONVIF never uploads diagnostics by itself - you decide whether to attach this file to a GitHub issue:
+  A diagnostics bundle to help debug a problem. It was generated locally and it was NOT sent anywhere.
+  Browser2ONVIF never uploads diagnostics by itself.
+
+  It is meant to be safe to attach to a GitHub issue - but please REVIEW IT FIRST:
   https://github.com/funnelcloudservices/browser2onvif/issues
 
 What is inside
   README.txt   this file
-  system.json  app version, OS / architecture, Docker or native mode, FFmpeg version, detected video encoders and an
-               anonymous summary of your cameras (cam_1, cam_2, ...: source type, resolution, FPS, encoder, state)
-  logs.txt     the last {lines} lines of the app log
+  system.json  app version and build (channel, date, expiry), OS / version / architecture, Docker or native mode,
+               FFmpeg version, detected video encoders, the UniFi Protect status summary and an anonymous summary of
+               your cameras (cam_1, cam_2, ...: source type, resolution, FPS, encoder, state, offline /
+               address lost, auto-refresh count, audio, Protect badge)
+  config.json  a redacted copy of your camera settings (cameras.json). Passwords, tokens, API keys, user names,
+               e-mail addresses, window titles, credentials and query strings inside URLs, public IP addresses and
+               non-IP host names are masked. Camera names, ports, LAN IP addresses and feature switches are KEPT so the
+               problem can be matched to a camera; each camera also carries its cam_N label from the logs.
+  logs.txt     the newest ~{log_mb} MB of the app log
 
-What was scrubbed
+What was scrubbed in system.json and logs.txt
   IPv4 / IPv6 addresses, MAC addresses, e-mail addresses, every web / RTSP URL (except GitHub project links),
   user names and passwords inside URLs, tokens, API keys, cookies and Authorization headers, your computer's
   user name in file paths, your computer's host name, and camera names / page URLs / window titles.
   Camera names are shown as cam_1, cam_2, ... in the logs and in system.json.
 
-Please open system.json and logs.txt and look through them before sharing. If anything private is left, delete it
+Never included: passwords from the Keychain / credential store, signing keys or certificates, or any other file.
+
+Please open config.json, system.json and logs.txt and look through them before sharing. If anything private is left, delete it
 from the file (or tell us so we can improve the scrubber).
 """
 
@@ -340,12 +530,13 @@ def build_diagnostics_zip(ctl):
     now = datetime.datetime.now()
     logs = "\n".join(scrub_text(line, terms) for line in _tail_lines(ctl)) + "\n"
     report = json.dumps(system_report(ctl, terms), indent=2, sort_keys=True)
-    readme = README.format(when=now.astimezone().isoformat(timespec="seconds"), lines=LOG_LINES).replace("\n", "\r\n" if platform_compat.is_windows() else "\n")
+    config = json.dumps(labeled_config(getattr(ctl, "config", {}) or {}), indent=2, sort_keys=True)
+    readme = README.format(when=now.astimezone().isoformat(timespec="seconds"), log_mb=LOG_TAIL_BYTES // (1024 * 1024)).replace("\n", "\r\n" if platform_compat.is_windows() else "\n")
     buffer = io.BytesIO()
     stamp = (now.year, now.month, now.day, now.hour, now.minute, now.second)
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, content in (("README.txt", readme), ("system.json", _checked_json(report)),
-                              ("logs.txt", logs)):
+                              ("config.json", config), ("logs.txt", logs)):
             info = zipfile.ZipInfo(name, date_time=stamp)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o600 << 16
