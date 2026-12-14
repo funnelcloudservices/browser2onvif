@@ -296,9 +296,16 @@
           <label class="setting">
             <div>
               <div class="setting-title">Check automatically every day</div>
-              <div class="setting-desc">Looks for a new release once a day. Nothing is downloaded until you ask.</div>
+              <div class="setting-desc">Looks for a new release on GitHub shortly after launch and every 12 hours. Nothing is downloaded or installed until you ask.</div>
             </div>
             <span class="switch"><input id="autoCheckUpdates" type="checkbox"><span class="slider"></span></span>
+          </label>
+          <label class="setting">
+            <div>
+              <div class="setting-title">Include pre-releases</div>
+              <div class="setting-desc">Also offer releases GitHub marks as pre-release (the highest version wins). Off: only the release marked Latest.</div>
+            </div>
+            <span class="switch"><input id="includePrereleases" type="checkbox"><span class="slider"></span></span>
           </label>
           <details class="setting-details" id="updFeedDetails">
             <summary>Custom Update Feed URL (HTTPS)</summary>

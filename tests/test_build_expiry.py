@@ -184,7 +184,7 @@ netutil.remove_aliases = lambda iface, ips: (True, "")
 checks = []
 
 
-def fake_check(feed, current, until, now=None):
+def fake_check(feed, current, until, now=None, include_prereleases=False):
     checks.append(feed)
     return {"status": "up_to_date", "current_version": current, "feed_url": "https://example.invalid/u.json",
             "checked_at": 1800000000.0, "message": "You are up to date."}

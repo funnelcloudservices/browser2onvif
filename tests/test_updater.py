@@ -9,6 +9,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 TMP = tempfile.mkdtemp(prefix="b2o-upd-")
 os.environ["HOME"] = TMP
+os.environ["B2O_UPDATE_CHECK"] = "1"   # the desktop default (automatic checks on) even on a Linux CI runner
 sys.path[:0] = [ROOT]
 
 import app_core, camera, netutil, ui_server, updater  # noqa: E402
@@ -452,7 +453,7 @@ ok(check("/updates.json", updates_until="2027-01-01")["eligible"] is True, "chec
 section("settings & daily throttle")
 cfg = {"cameras": [{"id": "x", "name": "Cam", "url": "https://a"}], "start_on_open": True}
 s0 = updater.settings_from_config(cfg)
-ok(s0 == {"auto_check_updates": True, "last_update_check": 0.0, "skipped_version": "", "update_feed_url": ""}, "defaults: auto on, never checked, nothing skipped, no custom feed")
+ok(s0 == {"auto_check_updates": True, "last_update_check": 0.0, "skipped_version": "", "update_feed_url": "", "include_prereleases": False}, "defaults: auto on, never checked, nothing skipped, no custom feed")
 vals = updater.clean_settings({"auto_check_updates": False, "skipped_version": "v2.1.0", "update_feed_url": " https://example.com/u.json ", "cameras": [], "ip": "1.1.1.1"})
 ok(vals == {"auto_check_updates": False, "skipped_version": "2.1.0", "update_feed_url": "https://example.com/u.json"}, "clean_settings normalizes and ignores unrelated keys")
 for bad in ({"auto_check_updates": "yes"}, {"update_feed_url": "http://example.com/u.json"}, {"update_feed_url": "file:///x"}, {"skipped_version": "banana"}, {"update_feed_url": "https://u:p@example.com/"}):
@@ -465,7 +466,8 @@ sa = updater.should_auto_check
 NOW = 1_800_000_000.0
 ok(sa({}, NOW) is True and sa({"auto_check_updates": True, "last_update_check": 0}, NOW) is True, "never checked -> due")
 ok(sa({"last_update_check": NOW - 3600}, NOW) is False, "1 hour ago -> not due")
-ok(sa({"last_update_check": NOW - 86399}, NOW) is False and sa({"last_update_check": NOW - 86400}, NOW) is True, "exactly 24 h -> due, one second less -> not")
+ok(updater.CHECK_INTERVAL_SECONDS == 12 * 3600, "automatic checks every 12 hours")
+ok(sa({"last_update_check": NOW - 43199}, NOW) is False and sa({"last_update_check": NOW - 43200}, NOW) is True, "exactly 12 h -> due, one second less -> not")
 ok(sa({"auto_check_updates": False, "last_update_check": 0}, NOW) is False, "auto_check_updates off -> never due")
 ok(sa({"last_update_check": NOW - 100}, NOW, interval_seconds=60) is True, "custom interval honoured")
 ok(sa({"last_update_check": NOW + 9999}, NOW) is True, "a last-check time in the future (clock change) does not block checks forever")
@@ -580,12 +582,12 @@ t0 = time.time()
 code, res = api("POST", "/api/updates/check")
 ok(code == 200 and res["status"] == "update_available" and res["latest_version"] == "2.1.0" and res["skipped"] is False, "POST check -> update_available (live HTTPS feed)")
 saved = json.load(open(app_core.config_path()))
-ok(t0 - 2 <= saved["last_update_check"] <= time.time() + 2, "check stamps last_update_check")
-ok(json.dumps(saved["cameras"], sort_keys=True) == CAMS_BEFORE and set(saved) <= {"cameras", "start_on_open", "open_at_login", "update_feed_url", "auto_check_updates", "last_update_check", "skipped_version"},
+ok("last_update_check" not in saved and t0 - 2 <= ctl.last_update_check <= time.time() + 2, "check stamps last_update_check in memory only (a check never writes the settings file)")
+ok(json.dumps(saved["cameras"], sort_keys=True) == CAMS_BEFORE and set(saved) <= {"cameras", "start_on_open", "open_at_login", "update_feed_url", "auto_check_updates", "skipped_version", "include_prereleases"},
    "camera entries untouched; only update keys added to the settings file: " + str(sorted(saved)))
 code, st = api("GET", "/api/updates/status")
-ok(st["latest"]["status"] == "update_available" and st["latest"]["latest_version"] == "2.1.0" and st["last_update_check"] == saved["last_update_check"], "status returns the cached result")
-ok(ctl.auto_check_updates() is None, "auto-check is throttled right after a check (24 h)")
+ok(st["latest"]["status"] == "update_available" and st["latest"]["latest_version"] == "2.1.0" and st["last_update_check"] == ctl.last_update_check, "status returns the cached result")
+ok(ctl.auto_check_updates() is None, "auto-check is throttled right after a check (12 h)")
 # skip
 code, st = api("POST", "/api/updates/settings", {"skipped_version": "v2.1.0"})
 ok(code == 200 and st["skipped_version"] == "2.1.0" and st["latest"]["skipped"] is True, "skip version saved; cached result flagged skipped")
@@ -676,18 +678,18 @@ del ctl.config["updates_until"]
 api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/gh/404"})
 code, res = api("POST", "/api/updates/check")
 ok(code == 200 and res["status"] == "no_releases" and "No public releases published yet" in res["message"], "404 feed -> no_releases with the friendly message (HTTP 200)")
-before_stamp = json.load(open(app_core.config_path()))["last_update_check"]
+before_stamp = ctl.last_update_check
 api("POST", "/api/updates/settings", {"update_feed_url": f"https://127.0.0.1:{dport}/nothing"})
 code, res = api("POST", "/api/updates/check")
 ok(code == 200 and res["status"] == "error" and res["message"], "unreachable feed -> status error (HTTP 200, clean message)")
-ok(json.load(open(app_core.config_path()))["last_update_check"] == before_stamp, "a failed check does not use up the day (offline Macs retry later)")
+ok(ctl.last_update_check == before_stamp and "last_update_check" not in json.load(open(app_core.config_path())), "a failed check does not count as a check (offline Macs retry later)")
 api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/updates-same.json"})
 ok(api("POST", "/api/updates/check")[1]["status"] == "up_to_date", "up_to_date via the API")
 ok(api("POST", "/api/updates/settings", {"update_feed_url": ""})[1]["update_feed_url"] == "" and api("GET", "/api/updates/status")[1]["latest"] is None, "clearing the custom feed URL resets to default and drops the stale result")
 
 section("background auto-check")
 api("POST", "/api/updates/settings", {"update_feed_url": BASE + "/updates.json", "auto_check_updates": True})
-ctl.config["last_update_check"] = 0; ctl.save()
+ctl.update_scheduler.next_due = 0
 stop = threading.Event()
 th = threading.Thread(target=ctl.update_loop, args=(stop, 0.0, 3600.0), daemon=True)
 t0 = time.time(); th.start()
@@ -699,15 +701,16 @@ ok(ctl.update_result and ctl.update_result["status"] == "update_available" and c
 stop.set(); th.join(3)
 ok(not th.is_alive(), "update_loop exits when stopped")
 api("POST", "/api/updates/settings", {"auto_check_updates": False})
-ctl.config["last_update_check"] = 0
+ctl.update_scheduler.next_due = 0
 ctl.update_result = None
 ok(ctl.auto_check_updates() is None and ctl.update_result is None, "auto-check disabled -> nothing happens")
 api("POST", "/api/updates/settings", {"auto_check_updates": True})
-ctl.config["last_update_check"] = time.time() - 90000
-ok(ctl.auto_check_updates()["status"] == "update_available", "auto-check runs when 25 h have passed")
+ctl.update_scheduler.next_due = time.monotonic() - 1
+ok(ctl.auto_check_updates()["status"] == "update_available", "auto-check runs when the scheduler says it is due")
+ok(ctl.auto_check_updates() is None and ctl.update_scheduler.next_due > time.monotonic() + 12 * 3600 - 60, "next automatic check is 12 h later")
 real_check = updater.check_for_update
 updater.check_for_update = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
-stop = threading.Event(); ctl.config["last_update_check"] = 0
+stop = threading.Event(); ctl.update_scheduler.next_due = 0
 th = threading.Thread(target=ctl.update_loop, args=(stop, 0.0, 3600.0), daemon=True); th.start(); time.sleep(0.5)
 ok(th.is_alive(), "update_loop survives an unexpected exception")
 stop.set(); th.join(3); updater.check_for_update = real_check

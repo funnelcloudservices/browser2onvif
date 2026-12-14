@@ -2151,6 +2151,7 @@
     $('#updVersion').textContent = 'Version ' + s.current_version;
     $('#updLastChecked').textContent = fmtWhen(s.last_update_check);
     $('#autoCheckUpdates').checked = !!s.auto_check_updates;
+    if ($('#includePrereleases')) $('#includePrereleases').checked = !!s.include_prereleases;
     const feed = $('#updFeedUrl');
     if (document.activeElement !== feed) feed.value = s.update_feed_url || '';
     if (s.update_feed_url && !upd.feedShown) { $('#updFeedDetails').open = true; upd.feedShown = true; }
@@ -2167,8 +2168,10 @@
     const show = updateAvailable() && !l.skipped && l.eligible !== false && upd.dismissed !== l.latest_version;
     $('#updateBanner').hidden = !show;
     if (show) {
-      $('#updateBannerText').textContent = 'Browser2ONVIF ' + vlabel(l.latest_version) + ' is available (you have ' +
-        vlabel(l.current_version) + ').';
+      const docker = upd.status && upd.status.docker_update;
+      const asset = docker ? ' Docker image: ' + docker.image + '.' : (l.asset_name ? ' Download: ' + l.asset_name + '.' : '');
+      $('#updateBannerText').textContent = 'Version ' + vlabel(l.latest_version) + ' is available (you have ' +
+        vlabel(l.current_version) + ').' + asset;
     }
   }
 
@@ -2481,6 +2484,11 @@
       const done = await saveUpdateSettings({ auto_check_updates: input.checked }, 'Setting saved');
       if (!done) input.checked = !input.checked;
     });
+    $('#includePrereleases').addEventListener('change', async (e) => {
+      const input = e.target;
+      const done = await saveUpdateSettings({ include_prereleases: input.checked }, input.checked ? 'Pre-releases included' : 'Only the Latest release');
+      if (!done) input.checked = !input.checked;
+    });
     $('#updFeedSave').addEventListener('click', () => saveUpdateSettings({ update_feed_url: $('#updFeedUrl').value.trim() }, 'Update feed saved'));
     $('#updFeedReset').addEventListener('click', async () => {
       $('#updFeedUrl').value = '';
@@ -2508,7 +2516,7 @@
       const done = await saveUpdateSettings({ skipped_version: l.latest_version }, 'Skipping ' + vlabel(l.latest_version));
       if (done) closeUpdateModal();
     });
-    setInterval(loadUpdateStatus, 5 * 60 * 1000);   // picks up a background daily check on a long-running app
+    setInterval(loadUpdateStatus, 5 * 60 * 1000);   // picks up a background check (every 12 h) on a long-running app
   }
 
   // ---------- build expiry (alpha / beta test builds) ----------

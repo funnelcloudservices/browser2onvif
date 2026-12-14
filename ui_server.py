@@ -210,6 +210,8 @@ class Controller:
         self.update_state_lock = threading.Lock()   # guards update_result / update_download
         self.update_result = None                   # latest check result (cached for the UI)
         self.update_download = {"state": "idle"}
+        self.update_scheduler = updater.UpdateScheduler()   # automatic checks: shortly after launch, then every 12 h
+        self.last_update_check = 0.0                        # in memory: a check never writes the settings file
         self.start_lock = threading.Lock()   # one start_many at a time; never held with self.lock during slow work
         self._log_handle = None
         self._log_path = ""
@@ -979,6 +981,7 @@ class Controller:
             latest = self._update_view(self.update_result)
             download = dict(self.update_download)
         data = updater.settings_from_config(self.config)
+        data["last_update_check"] = getattr(self, "last_update_check", 0.0) or data["last_update_check"]   # older builds saved it
         data.update({
             "current_version": updater.get_current_version(),
             "latest": latest,
@@ -999,31 +1002,41 @@ class Controller:
             with self.lock:
                 feed = str(self.config.get("update_feed_url") or "")
                 until = self.config.get("updates_until") or None   # future 1-year-updates licence hook
-            result = updater.check_for_update(feed, updater.get_current_version(), until)
-            if result["status"] != "error":   # an offline Mac simply retries at the next launch / hour
-                with self.lock:
-                    self.config["last_update_check"] = float(result["checked_at"])
-                    self.save()
+                include = updater.settings_from_config(self.config)["include_prereleases"]
+            result = updater.check_for_update(feed, updater.get_current_version(), until, include_prereleases=include)
+            if result["status"] != "error":   # kept in memory only: checking never writes cameras.json
+                self.last_update_check = float(result["checked_at"])
+            new_error = self.update_scheduler.record(result)   # next automatic check: 12 h, or a back-off after errors
             with self.update_state_lock:
-                self.update_result = result
+                if result["status"] == "error" and automatic and self.update_result and self.update_result.get("status") != "error":
+                    pass   # a background failure (offline, rate limit) keeps the last good answer and its banner
+                else:
+                    self.update_result = result
             view = self._update_view(result)
         if result["status"] == "update_available":
-            self.log(f"Update check: version {result['latest_version']} is available.")
-        elif result["status"] == "error" or not automatic:
+            if not automatic or not view.get("skipped"):
+                self.log(f"Update check: version {result['latest_version']} is available.")
+        elif result["status"] == "error":
+            if not automatic:
+                self.log(f"Update check: {result['message']}")
+            elif new_error:   # quiet in the background: each distinct problem is logged once
+                self.log(f"Automatic update check failed ({new_error}) It tries again later.")
+        elif not automatic:
             self.log(f"Update check: {result['message']}")
         self.publish("update", {"latest": view})
         return view
 
     def auto_check_updates(self):
-        """Run a check only when the daily throttle says so. Safe to call at any time."""
+        """Run a check only when the 12 h scheduler says so. Safe to call at any time."""
         if self.closed:
             return None
         with self.lock:
-            due = updater.should_auto_check(self.config)
-        return self.check_updates(automatic=True) if due else None
+            enabled = updater.settings_from_config(self.config)["auto_check_updates"]
+        return self.check_updates(automatic=True) if self.update_scheduler.due(enabled) else None
 
-    def update_loop(self, stop_event, first_delay=4.0, interval=3600.0):
-        """Background daily check: starts shortly after launch, re-evaluates hourly (the app can run for weeks)."""
+    def update_loop(self, stop_event, first_delay=updater.FIRST_CHECK_DELAY, interval=60.0):
+        """Background checks: the first one shortly after launch, then every 12 h (UpdateScheduler decides; this loop
+        only wakes up every interval seconds to ask). Runs on its own daemon thread, never blocks the UI or cameras."""
         if stop_event.wait(first_delay):
             return
         while not self.closed:
@@ -1037,7 +1050,8 @@ class Controller:
     def save_update_settings(self, body):
         values = updater.clean_settings(body)   # raises ValueError first
         with self.lock:
-            feed_changed = "update_feed_url" in values and values["update_feed_url"] != str(self.config.get("update_feed_url") or "")
+            feed_changed = ("update_feed_url" in values and values["update_feed_url"] != str(self.config.get("update_feed_url") or "")) or (
+                "include_prereleases" in values and values["include_prereleases"] != bool(self.config.get("include_prereleases")))
             updater.apply_settings(self.config, values)
             self.save()
         if feed_changed:

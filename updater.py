@@ -41,7 +41,10 @@ MAX_FEED_BYTES = 512 * 1024           # updates.json / GitHub release JSON
 MAX_SHA_BYTES = 16 * 1024             # a .dmg.sha256 file
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024
 MAX_NOTES_CHARS = 20000
-CHECK_INTERVAL_SECONDS = 24 * 60 * 60
+CHECK_INTERVAL_SECONDS = 12 * 60 * 60   # automatic checks: shortly after launch, then every 12 hours
+FIRST_CHECK_DELAY = 20.0                 # seconds after launch before the first automatic check
+ERROR_BACKOFF_SECONDS = 60 * 60          # after a failed automatic check: 1 h, 2 h, 4 h ... (capped at the interval)
+UPDATE_CHECK_ENV = "B2O_UPDATE_CHECK"    # "0" / "1": the default for automatic checks when the user has not saved one
 MAX_REDIRECTS = 5
 CHUNK = 256 * 1024
 
@@ -60,6 +63,29 @@ class UpdateError(Exception):
 
 class NoReleasesError(UpdateError):
     """The feed answered 404 (private repo, or nothing published yet)."""
+
+
+class RateLimitError(UpdateError):
+    """GitHub (or the feed) answered 403 / 429. retry_after: seconds to wait, when the server said so."""
+
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def retry_after_seconds(headers, now=None):
+    """Seconds to wait from Retry-After (seconds) or X-RateLimit-Reset (epoch). None when absent or unreadable."""
+    now = time.time() if now is None else now
+    try:
+        value = str(headers.get("Retry-After") or "").strip()
+        if value.isdigit():
+            return int(value)
+        reset = str(headers.get("X-RateLimit-Reset") or "").strip()
+        if reset.isdigit() and int(reset) > now:
+            return int(int(reset) - now)
+    except Exception:
+        pass
+    return None
 
 
 class VerificationError(UpdateError):
@@ -289,7 +315,8 @@ def open_url(url, allow_private=False, accept="*/*", timeout=None, what="URL"):
                 raise NoReleasesError(NO_RELEASES_MESSAGE)
             raise UpdateError(f"The {what} was not found on the server (HTTP 404).")
         if error.code in (403, 429):
-            raise UpdateError("The update server is limiting requests right now. Try again later.")
+            raise RateLimitError("The update server is limiting requests right now. Try again later.",
+                                 retry_after_seconds(error.headers or {}))
         raise UpdateError(f"The update server answered HTTP {error.code}.")
     except urllib.error.URLError as error:
         reason = error.reason
@@ -495,6 +522,7 @@ def _parse_github(data, allow_private):
         sha_url = asset_url(sums[0]) if sums else ""
     return {
         "source": "github",
+        "asset_name": str(dmg.get("name") or "")[:120] if dmg else "",
         "version": _version_field(data.get("tag_name")).lstrip("vV"),
         "tag": str(data.get("tag_name") or "")[:64],
         "published_at": str(data.get("published_at") or "")[:40],
@@ -546,13 +574,16 @@ def is_eligible_for_update(published_at, updates_until=None):
 
 # ---------------------------------------------------------------- checking
 
-def check_for_update(feed_url="", current_version=None, updates_until=None, now=None):
-    """Live check. Never raises: returns {status: up_to_date|update_available|no_releases|error, ...}."""
+def check_for_update(feed_url="", current_version=None, updates_until=None, now=None, include_prereleases=False):
+    """Live check. Never raises: returns {status: up_to_date|update_available|no_releases|error, ...}.
+
+    By default the release GitHub marks Latest is offered. Alpha / beta builds, or include_prereleases=True,
+    look at the newest releases instead and offer the highest version, pre-releases included."""
     current = current_version or get_current_version()
-    prerelease_build = is_prerelease_version(current)
+    prerelease_build = is_prerelease_version(current) or bool(include_prereleases)
     url = (feed_url or "").strip() or DEFAULT_FEED_URL
     if url == DEFAULT_FEED_URL and prerelease_build:
-        url = PRERELEASE_FEED_URL   # alpha / beta builds follow pre-releases too
+        url = PRERELEASE_FEED_URL   # alpha / beta builds (or the opt-in) follow pre-releases too
     result = {"status": "error", "current_version": current, "feed_url": url, "checked_at": now or time.time(),
               "message": ""}
     try:
@@ -577,6 +608,7 @@ def check_for_update(feed_url="", current_version=None, updates_until=None, now=
             "macos_compatible": compatible,
             "eligible": eligible,
             "source": release["source"],
+            "asset_name": release.get("asset_name", ""),
             "message": "",
         })
         if newer:
@@ -589,6 +621,8 @@ def check_for_update(feed_url="", current_version=None, updates_until=None, now=
             result["message"] = f"Browser2ONVIF {current} is up to date."
     except NoReleasesError as error:
         result.update({"status": "no_releases", "message": str(error)})
+    except RateLimitError as error:
+        result.update({"status": "error", "message": str(error), "rate_limited": True, "retry_after": error.retry_after})
     except UpdateError as error:
         result.update({"status": "error", "message": str(error)})
     except Exception as error:  # defensive: the UI must always get an answer
@@ -707,11 +741,23 @@ def settings_from_config(config):
     except (TypeError, ValueError):
         last = 0.0
     return {
-        "auto_check_updates": bool(config.get("auto_check_updates", True)),
+        "auto_check_updates": bool(config.get("auto_check_updates", auto_check_default())),
         "last_update_check": last,
         "skipped_version": str(config.get("skipped_version") or ""),
         "update_feed_url": str(config.get("update_feed_url") or ""),
+        "include_prereleases": bool(config.get("include_prereleases", False)),
     }
+
+
+def auto_check_default(environ=None):
+    """Automatic checks when the user has not saved a choice: on in the desktop apps, off in Docker / headless
+    Linux. B2O_UPDATE_CHECK=0 / 1 overrides that default (tests and CI set 0); a saved setting always wins."""
+    value = str((os.environ if environ is None else environ).get(UPDATE_CHECK_ENV, "")).strip().lower()
+    if value in ("0", "false", "no", "off"):
+        return False
+    if value in ("1", "true", "yes", "on"):
+        return True
+    return not platform_compat.linux_runtime()
 
 
 def clean_settings(body, current=None):
@@ -722,6 +768,10 @@ def clean_settings(body, current=None):
         if not isinstance(body["auto_check_updates"], bool):
             raise ValueError("auto_check_updates must be true or false.")
         values["auto_check_updates"] = body["auto_check_updates"]
+    if "include_prereleases" in body:
+        if not isinstance(body["include_prereleases"], bool):
+            raise ValueError("include_prereleases must be true or false.")
+        values["include_prereleases"] = body["include_prereleases"]
     if "skipped_version" in body:
         text = str(body["skipped_version"] or "").strip()
         if text:
@@ -743,7 +793,7 @@ def clean_settings(body, current=None):
 
 
 def apply_settings(config, values):
-    for key in ("auto_check_updates", "skipped_version", "update_feed_url"):
+    for key in ("auto_check_updates", "skipped_version", "update_feed_url", "include_prereleases"):
         if key in values:
             config[key] = values[key]
     if "last_update_check" in values:
@@ -760,6 +810,46 @@ def should_auto_check(settings, now=None, interval_seconds=CHECK_INTERVAL_SECOND
     if last <= 0 or last > now + 60:   # never checked, or a clock that jumped: check again
         return True
     return now - last >= interval_seconds
+
+
+class UpdateScheduler:
+    """When the next automatic check is due (pure bookkeeping: no I/O, no threads; tests use a fake clock).
+
+    After a good answer the next check is interval later (12 h). After a failure it backs off 1 h, 2 h, 4 h ...
+    up to the interval, or longer when the server sent Retry-After / X-RateLimit-Reset. record() returns the error
+    message only when it differs from the previous one, so an offline Mac does not fill the log."""
+
+    def __init__(self, clock=time.monotonic, interval=CHECK_INTERVAL_SECONDS, first_delay=0.0,
+                 error_backoff=ERROR_BACKOFF_SECONDS, max_backoff=CHECK_INTERVAL_SECONDS):
+        self.clock = clock
+        self.interval = interval
+        self.error_backoff = error_backoff
+        self.max_backoff = max_backoff
+        self.failures = 0
+        self.last_error = ""
+        self.next_due = clock() + first_delay
+
+    def due(self, enabled):
+        return bool(enabled) and self.clock() >= self.next_due
+
+    def record(self, result):
+        now = self.clock()
+        result = result or {}
+        if result.get("status") != "error":
+            self.failures, self.last_error = 0, ""
+            self.next_due = now + self.interval
+            return None
+        self.failures += 1
+        wait = min(self.max_backoff, self.error_backoff * 2 ** min(self.failures - 1, 16))
+        retry = result.get("retry_after")
+        if isinstance(retry, (int, float)) and not isinstance(retry, bool) and retry > 0:
+            wait = max(wait, min(float(retry), self.max_backoff))
+        self.next_due = now + wait
+        message = str(result.get("message") or "Update check failed.")
+        if message == self.last_error:
+            return None
+        self.last_error = message
+        return message
 
 
 # ---------------------------------------------------------------- hands-free self-update (macOS .app swap, Windows silent Setup)
