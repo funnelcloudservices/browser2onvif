@@ -45,6 +45,7 @@ Whether it's a live weather radar, flight tracker, status dashboard, or a native
 - **Automatic ONVIF & WS-Discovery:** Broadcasts each virtual camera over UDP 3702 (with per-IP rate limiting) so UniFi Protect and other NVRs discover it automatically.
 - **Optional Dedicated LAN IPs:** Assigns each camera its own IP alias on your local subnet so multiple virtual cameras adopt cleanly side-by-side.
 - **Diagnostics bundle:** Settings > Diagnostics & Support > **Download Diagnostics Bundle (.zip)** (or GET /api/diagnostics/export) builds a zip locally. Nothing is ever uploaded. It holds the newest ~5 MB of the app log (scrubbed of IPs, URLs, user names and secrets), system.json (version and build channel, OS and version, architecture, FFmpeg version, encoders, and each camera's state: running / offline / address lost, auto-refresh count, audio, Protect badge), a redacted config.json (scrubbed exactly like the logs: camera names become cam_1, cam_2, ...; IP addresses, URLs, host names, user names, passwords, tokens, API keys and webhook addresses are masked; ports, ids and on / off switches are kept) and a README.txt. It is meant to be safe to attach to a GitHub issue, but please look through it first. Keychain secrets and signing material are never included.
+- **Offline alerts (opt-in):** Settings > Alerts sends a JSON webhook (Home Assistant friendly) when a camera goes offline, comes back, loses its dedicated address or keeps auto-refreshing; one alert per camera and event every 5 minutes at most. See [Offline alerts](#offline-alerts).
 - **Dedicated address watchdog:** every 30 seconds the app checks that each dedicated camera address is still on its network interface (macOS can drop extra addresses during a network refresh, for example when Wi-Fi joins the same LAN). If one disappears the camera goes offline cleanly (RTSP and ONVIF closed, WS-Discovery goodbye sent) instead of advertising an unreachable address, and the card shows *Address lost — re-adding*. The app re-adds all missing addresses of that interface in one administrator prompt, at most once every 10 minutes (an unattended Mac shows *Address lost — reopen app* until you approve the prompt or reopen the app). As soon as the address is back, by any means, the camera comes back online by itself. Only the camera addresses the app owns are touched.
 - **NVRs Tab (UniFi Protect, Blue Iris & Generic ONVIF/RTSP):** One tab with three sub-tabs for hooking your virtual cameras up to an NVR:
   - **UniFi Protect:** optional adoption check against your Protect console (credentials in the macOS Keychain, TOFU TLS pinning).
@@ -198,6 +199,55 @@ Webpage cameras don't need Screen Recording. Once builds are signed with an Appl
 
 Use `./build_app.sh --no-install` to build `Browser2ONVIF.app` in the project directory without copying it to `/Applications`.
 
+## Offline alerts
+
+Browser2ONVIF can tell you when a camera needs attention. **Settings > Alerts** is off by default. Turn it on, paste a webhook address (a Home Assistant webhook works directly), press **Save**, then **Send test alert** to check the connection. Nothing is written to your settings file until you press Save.
+
+An alert is one JSON `POST` with these fields:
+
+```json
+{
+  "event": "camera_offline",
+  "camera": "Scanner",
+  "camera_id": "04e45a1d-478c-40f5-aed7-f2e8da6d9cda",
+  "reason": "Address lost — re-adding",
+  "reason_code": "address_lost",
+  "timestamp": "2026-12-13T21:05:07-05:00",
+  "app_version": "2.0.0-alpha.14",
+  "host": "wall-mac.local"
+}
+```
+
+| `event` | When it is sent |
+| --- | --- |
+| `camera_offline` | A camera went offline for any reason (`reason_code`: `permission_missing`, `address_lost` or `capture_failure`) |
+| `camera_online` | The camera is streaming again. Sent only if its offline alert was sent |
+| `address_lost` | The camera's dedicated IP address disappeared from its network interface (the camera also sends `camera_offline`) |
+| `refresh_storm` | The camera auto-refreshed 3 or more times within 30 minutes (both numbers are configurable in Settings) |
+| `test` | You pressed **Send test alert** |
+
+Flap protection: at most one alert per camera per event type every 5 minutes. Sending happens in the background with a 5 second timeout and one retry; a failure is written to the log (never with the address) and never affects a camera. The webhook address is stored with your other settings and is left out of diagnostics bundles. Redirects are not followed, and an `https://` address needs a certificate your Mac trusts (use `http://` for a local Home Assistant with a self-signed certificate).
+
+### Home Assistant example
+
+In Home Assistant, create an automation with a webhook trigger and a phone notification (replace `notify.mobile_app_your_phone` with your phone's notify service). The webhook address to paste into Browser2ONVIF is `http://<home-assistant-ip>:8123/api/webhook/b2o-camera-alert`.
+
+```yaml
+alias: Browser2ONVIF camera alert
+trigger:
+  - platform: webhook
+    webhook_id: b2o-camera-alert
+    allowed_methods: [POST]
+    local_only: true
+action:
+  - service: notify.mobile_app_your_phone
+    data:
+      title: "Camera {{ trigger.json.event | replace('_', ' ') }}"
+      message: "{{ trigger.json.camera }}: {{ trigger.json.reason }} ({{ trigger.json.host }}, {{ trigger.json.timestamp }})"
+```
+
+Use a long, random `webhook_id` (it acts as the password), and add a `condition` on `trigger.json.event` (for example only `camera_offline` and `refresh_storm`) if you want fewer notifications.
+
 ## Building a .dmg Installer
 
 `build_dmg.sh` packages `Browser2ONVIF.app` into a compressed, drag-to-Applications disk image using only built-in macOS tools (`hdiutil`, `osascript`, `ditto`, `codesign`, `xcrun notarytool`, `shasum`):
@@ -260,6 +310,7 @@ Browser2ONVIF includes a built-in, dependency-free update checker (`updater.py`)
 | `camera.py` & `cdp.py` | Chrome CDP & `b2o-screencap` capture runtimes and `ffmpeg` VideoToolbox pipeline |
 | `onvif_server.py`, `rtsp_server.py`, `discovery.py` | Hardened ONVIF SOAP service, RTSP streaming server, and rate-limited WS-Discovery responder |
 | `netutil.py` | Dedicated LAN IP alias management |
+| `alerts.py` | Opt-in offline alerts (webhook POST on offline / back online / address lost / refresh storm, debounced, background sender) |
 | `alias_watchdog.py` | Dedicated address watchdog (detects a vanished camera IP, goes offline, re-adds once per 10 minutes, recovers) |
 | `unifi.py` | Optional UniFi Protect adoption check with macOS Keychain & TOFU TLS cert pinning |
 | `onvif_credentials.py` | ONVIF user name / password (default `admin` / `admin`, custom password in Keychain), WS-UsernameToken and HTTP Basic verification, and the "Require ONVIF authentication" policy |

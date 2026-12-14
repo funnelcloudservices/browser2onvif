@@ -312,6 +312,36 @@
             <p class="hint">Leave empty to use the official GitHub Releases feed. Only https:// addresses are accepted. Accepts an updates.json file or a GitHub Releases API URL.</p>
           </details>
         </div>
+        <div class="panel settings-list alerts-panel" id="alertsPanel">
+          <label class="setting">
+            <div>
+              <div class="setting-title">Alerts</div>
+              <div class="setting-desc">Send a webhook (a JSON POST, for example to Home Assistant) when a camera goes offline, comes back, loses its dedicated address, or keeps auto-refreshing. Off by default.</div>
+            </div>
+            <span class="switch"><input id="alertsEnabled" type="checkbox"><span class="slider"></span></span>
+          </label>
+          <div class="setting alerts-form">
+            <div class="alerts-fields">
+              <label class="alerts-field">Webhook address
+                <input id="alertsUrl" type="text" spellcheck="false" autocomplete="off" placeholder="http://192.168.1.50:8123/api/webhook/your-id">
+              </label>
+              <div class="alerts-numbers">
+                <label class="alerts-field">Refresh storm: refreshes
+                  <input id="alertsStormCount" type="number" min="2" max="50" step="1" value="3">
+                </label>
+                <label class="alerts-field">within (minutes)
+                  <input id="alertsStormMinutes" type="number" min="1" max="1440" step="1" value="30">
+                </label>
+              </div>
+              <div class="setting-desc">At most one alert per camera per event every 5 minutes. A &ldquo;back online&rdquo; alert is sent only after an &ldquo;offline&rdquo; one. The address is stored with your other settings and left out of diagnostics bundles.</div>
+              <div id="alertsStatus" class="setting-desc alerts-status" role="status" aria-live="polite"></div>
+            </div>
+            <div class="alerts-actions">
+              <button type="button" id="alertsSave" class="btn btn-success">Save</button>
+              <button type="button" id="alertsTest" class="btn btn-secondary">Send test alert</button>
+            </div>
+          </div>
+        </div>
         <div class="panel settings-list diagnostics-panel" id="diagnosticsPanel">
           <div class="setting">
             <div>

@@ -2044,6 +2044,62 @@
   function renderSettings() {
     $('#openAtLogin').checked = !!state.settings.open_at_login;
     $('#startOnOpen').checked = !!state.settings.start_on_open;
+    renderAlerts();
+  }
+
+  // ---------- alerts (opt-in webhook; saved only when you press Save or flip the switch) ----------
+  function renderAlerts() {
+    const a = state.settings.alerts;
+    if (!a || !$('#alertsUrl')) return;
+    $('#alertsEnabled').checked = !!a.enabled;
+    const active = document.activeElement;
+    if (!['alertsUrl', 'alertsStormCount', 'alertsStormMinutes'].includes(active && active.id)) {
+      $('#alertsUrl').value = a.webhook_url || '';
+      $('#alertsStormCount').value = a.storm_count;
+      $('#alertsStormMinutes').value = a.storm_minutes;
+    }
+  }
+
+  function alertsForm(extra) {
+    return Object.assign({
+      webhook_url: $('#alertsUrl').value.trim(),
+      storm_count: Number($('#alertsStormCount').value),
+      storm_minutes: Number($('#alertsStormMinutes').value),
+    }, extra || {});
+  }
+
+  function setAlertsStatus(text) { const n = $('#alertsStatus'); if (n) n.textContent = text || ''; }
+
+  async function saveAlerts(extra, okMessage) {
+    const result = await run(() => api('/api/alerts/save', { method: 'POST', body: alertsForm(extra) }), okMessage);
+    if (result) state.settings.alerts = result;
+    renderAlerts();
+    return !!result;
+  }
+
+  async function sendTestAlert() {
+    setAlertsStatus('Sending test alert\u2026');
+    $('#alertsTest').disabled = true;
+    try {
+      const result = await api('/api/alerts/test', { method: 'POST', body: { webhook_url: $('#alertsUrl').value.trim() } });
+      setAlertsStatus(result.ok ? 'Test alert delivered (' + result.message + ').' : 'Test alert failed: ' + result.message);
+    } catch (err) {
+      setAlertsStatus('Test alert failed: ' + (err.message || String(err)));
+    } finally {
+      $('#alertsTest').disabled = false;
+    }
+  }
+
+  function wireAlerts() {
+    if (!$('#alertsSave')) return;
+    $('#alertsSave').addEventListener('click', () => saveAlerts({ enabled: $('#alertsEnabled').checked }, 'Alert settings saved'));
+    $('#alertsEnabled').addEventListener('change', async (e) => {
+      const box = e.target;
+      const done = await saveAlerts({ enabled: box.checked }, box.checked ? 'Alerts on' : 'Alerts off');
+      if (!done) box.checked = !box.checked;
+    });
+    $('#alertsTest').addEventListener('click', sendTestAlert);
+    $('#alertsUrl').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#alertsSave').click(); } });
   }
 
   async function saveSetting(key, input) {
@@ -2698,6 +2754,7 @@
     $('#openAtLogin').addEventListener('change', (e) => saveSetting('open_at_login', e.target));
     $('#startOnOpen').addEventListener('change', (e) => saveSetting('start_on_open', e.target));
     wireUpdates();
+    wireAlerts();
     wireDiagnostics();
     wireBuildExpiry();
     wireOnvifCreds();

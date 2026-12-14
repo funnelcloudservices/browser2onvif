@@ -27,6 +27,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -54,6 +55,7 @@ import onvif_credentials  # noqa: E402
 import overlays  # noqa: E402
 import alias_watchdog  # noqa: E402
 import auto_refresh  # noqa: E402
+import alerts  # noqa: E402
 import audio  # noqa: E402
 import platform_compat  # noqa: E402
 import ui_state  # noqa: E402
@@ -213,6 +215,9 @@ class Controller:
         self._log_path = ""
         self._log_lock = threading.Lock()
         self.discovery = discovery.Discovery(self.log)
+        # Opt-in offline alerts (webhook). Only reads runtimes / config; its failures never reach a camera.
+        self.alerts = alerts.AlertManager(lambda: self.runtimes, lambda: alerts.settings_from_config(self.config), self.log,
+                                          version=updater.get_current_version(), host=socket.gethostname())
         # Chrome left behind by a crashed run would hold the profiles and break launches.
         camera.kill_orphan_profile_chrome(self.log)
         camera.kill_orphan_capture_helpers(self.log)
@@ -348,6 +353,7 @@ class Controller:
             "settings": {
                 "open_at_login": bool(self.config.get("open_at_login")),
                 "start_on_open": bool(self.config.get("start_on_open", True)),
+                "alerts": alerts.settings_from_config(self.config),
             },
             "unifi": {
                 "host": self.config.get("unifi_host", ""),
@@ -809,6 +815,23 @@ class Controller:
                 self.log("Open at login does not apply here; Docker restarts the container (restart: unless-stopped).")
                 return
             app_core.set_login_item(self.config["open_at_login"], self.log)
+
+    def save_alerts(self, body):
+        """Save the Alerts section. New keys reach cameras.json only here (when the user presses Save)."""
+        values = alerts.clean_settings(body)
+        with self.lock:
+            merged = {**alerts.settings_from_config(self.config), **values}
+            if merged["enabled"] and not merged["webhook_url"]:
+                raise ValueError("Add a webhook address before turning alerts on.")
+            alerts.apply_settings(self.config, values)
+            self.save()
+        self.log("Saved the alert settings (alerts are " + ("on" if merged["enabled"] else "off") + ").")
+        return alerts.settings_from_config(self.config)
+
+    def send_test_alert(self, body):
+        """POST one test alert now (to the address in the form when given, else the saved one)."""
+        ok, message = self.alerts.send_test(str((body or {}).get("webhook_url") or "").strip() or None)
+        return {"ok": ok, "message": message}
 
     def save_unifi(self, body):
         with self.lock:
@@ -1777,6 +1800,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, ctl.state()["settings"])
         if path == "/api/settings/onvif-credentials":
             return self._json(200, ctl.save_onvif_credentials(body))
+        if path == "/api/alerts/save":
+            return self._json(200, ctl.save_alerts(body))
+        if path == "/api/alerts/test":
+            return self._json(200, ctl.send_test_alert(body))
         if path == "/api/unifi/save":
             ctl.save_unifi(body)
             return self._json(200, ctl.state()["unifi"])
@@ -1995,6 +2022,7 @@ def main(argv=None):
     # Dedicated address watchdog: a camera's own IP can vanish from the interface (macOS network refresh).
     address_watchdog = alias_watchdog.AliasWatchdog(lambda: controller.runtimes, controller.discovery, controller.log)
     threading.Thread(target=address_watchdog.run, args=(pump_stop,), name="address-watchdog", daemon=True).start()
+    threading.Thread(target=controller.alerts.run, args=(pump_stop,), name="alert-monitor", daemon=True).start()
     controller.log(f"Browser2ONVIF UI ready on {host}:{port}.")
     if remote:   # the token itself is never printed or logged
         where = "from B2O_UI_TOKEN" if token_source == "B2O_UI_TOKEN" else f"saved in {token_source}"

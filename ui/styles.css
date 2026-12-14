@@ -772,7 +772,16 @@ input::placeholder { color: var(--text-3); }
 .expired-actions { justify-content: center; flex-wrap: wrap; }
 
 /* ---------- Diagnostics & Support ---------- */
-.diagnostics-panel { margin-top: 16px; }
+.alerts-panel, .diagnostics-panel { margin-top: 16px; }
+.alerts-form { align-items: flex-start; gap: 16px; }
+.alerts-fields { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.alerts-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-2); }
+.alerts-field input { width: 100%; box-sizing: border-box; }
+.alerts-numbers { display: flex; flex-wrap: wrap; gap: 12px; }
+.alerts-numbers .alerts-field { width: 150px; }
+.alerts-actions { display: flex; flex-direction: column; gap: 8px; flex: none; }
+.alerts-status:empty { display: none; }
+@media (max-width: 760px) { .alerts-form { flex-direction: column; } .alerts-actions { flex-direction: row; } }
 .diag-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; flex: none; }
 .diag-privacy { color: var(--text-2); }
 .diag-status { min-height: 0; user-select: text; -webkit-user-select: text; }
