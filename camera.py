@@ -24,6 +24,7 @@ import auto_refresh
 import audio
 import camera_windows
 import cdp
+import crop
 import netutil
 import onvif_server
 import overlays
@@ -116,7 +117,7 @@ def screen_fps(spec):
 MIN_WIDTH, MAX_WIDTH = 320, 4096
 MIN_HEIGHT, MAX_HEIGHT = 240, 2160
 WEB_FPS_MIN, WEB_FPS_MAX = 1, 30
-FIT_MODES = ("fit", "stretch")
+FIT_MODES = ("fit", "stretch", "fill")   # fill: scale up and trim the edges instead of adding bars (webpage cameras)
 DEFAULT_FIT = "fit"
 BASE_BITRATE_KBPS = 2500  # the bitrate of the original 1280x720 stream; larger streams scale up from it
 # H.264 levels (name, level_idc, max macroblocks per frame, max macroblocks per second), smallest first.
@@ -183,7 +184,7 @@ def clean_fit(body):
     if raw in (None, ""):
         return None
     if raw not in FIT_MODES:
-        raise ValueError("Fit must be 'fit' (keep the aspect ratio) or 'stretch'.")
+        raise ValueError("Fit must be 'fit' (keep the aspect ratio), 'stretch' or 'fill' (trim the edges).")
     return raw
 
 
@@ -232,6 +233,8 @@ def fit_filter(width, height, fit):
     """The ffmpeg video filter that turns any input frame size into exactly width x height."""
     if fit == "stretch":
         return f"scale={width}:{height}"
+    if fit == "fill":
+        return f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
     return (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black")
 
@@ -637,6 +640,63 @@ class CameraRuntime:
         headed = self.source_type == "webpage" and not (spec.get("headless") or chrome_forced_headless())
         self._follows_window = headed
         self._needs_scale = self.source_type != "webpage" or headed
+        self._configure_crop(spec)
+        self._needs_scale = self._needs_scale or self._crop.active   # a cropped frame is never the stream's size
+
+    zoom = 1.0                 # page scale of the saved crop (1 = none); read by _apply_viewport
+    _want_full = False         # the "pick region" preview asked for one uncropped screenshot
+    _viewport_dirty = False    # an edited zoom is waiting for the capture loop to apply it
+    full_jpeg, full_jpeg_at = b"", 0.0
+
+    @property
+    def _crop(self):
+        """This camera's crop tracker (inactive until a crop is saved; created on first use)."""
+        tracker = self.__dict__.get("_crop_tracker")
+        if tracker is None:
+            tracker = self.__dict__["_crop_tracker"] = crop.CropTracker()
+        return tracker
+
+    def _configure_crop(self, spec):
+        """Opt-in per-camera crop / zoom (crop.py). Only webpage cameras have one; a bad saved entry means no crop."""
+        wanted = crop.safe_crop(spec.get("crop")) if self.source_type == "webpage" else None
+        self._crop.configure(wanted, (self.width, self.height), self.fit)
+        self.zoom = self._crop.zoom
+        self._want_full = False
+        self.full_jpeg, self.full_jpeg_at = b"", 0.0
+
+    def can_apply_crop(self, spec):
+        """True when an edited crop / zoom can take effect on the running camera without restarting it: the encoder
+        already scales (so a differently sized frame is fine), or the new setting does not change the frame size."""
+        wanted = crop.safe_crop(spec.get("crop")) if self.source_type == "webpage" else None
+        return self.source_type == "webpage" and (self._needs_scale or not crop.is_active(wanted))
+
+    def apply_crop(self, spec):
+        """Take an edited crop / zoom on a running camera. The capture loop applies it on its next turn."""
+        self.spec = spec
+        self._configure_crop(spec)
+        self._viewport_dirty = True
+        self.log(f"{self.name}: crop / zoom updated ({self.crop_text()}).")
+
+    def crop_text(self):
+        tracker = self._crop
+        if not tracker.active:
+            return "off"
+        x, y, w, h = tracker.current_rect()
+        what = f"selector {tracker.selector}" if tracker.selector else f"region {x:.0%},{y:.0%} {w:.0%}x{h:.0%}"
+        return f"{what}, zoom {tracker.zoom:g}, {self.fit}"
+
+    def request_full_frame(self, wait=2.5):
+        """The whole page (no crop) for the 'pick region' preview: the capture loop takes one uncropped screenshot
+        on its next turn. Returns the JPEG or b"" when the camera did not deliver one in time. The stream is not touched."""
+        if not self._crop.active:
+            return self.raw_jpeg or self.latest_jpeg
+        started = time.monotonic()
+        self._want_full = True
+        while time.monotonic() - started < wait and not self._stop.is_set():
+            if self.full_jpeg_at >= started:
+                return self.full_jpeg
+            time.sleep(0.05)
+        return self.full_jpeg if self.full_jpeg_at >= started - 5.0 else b""
 
     @property
     def watchdog(self):
@@ -1085,7 +1145,7 @@ class CameraRuntime:
 
     # ---- visible Chrome window: exact viewport + follow the user's resizing ----
     def _apply_viewport(self, width, height, wait=False):
-        params = {"width": int(width), "height": int(height), "deviceScaleFactor": 1, "mobile": False}
+        params = crop.viewport_params(int(width), int(height), getattr(self, "zoom", 1.0))   # zoom 1: width x height, scale 1
         if wait:
             self._cdp_call("Emulation.setDeviceMetricsOverride", params)
         else:
@@ -1418,6 +1478,20 @@ class CameraRuntime:
         else:
             raise BrowserGone("The page did not answer a reload.")
         self._apply_viewport(*self._viewport)
+        self._crop.reload()   # a selector's box is looked up again once the page has loaded
+
+    def _look_up_crop(self):
+        """Ask the page where the crop selector is (or how far it is scrolled). Quiet: any failure keeps the last region."""
+        tracker = self._crop
+        if not tracker.look_due():
+            return
+        reply = self._cdp_call("Runtime.evaluate", {"expression": tracker.expression(), "returnByValue": True}, timeout=2)
+        value = (((reply or {}).get("result") or {}).get("result") or {}).get("value")
+        event = tracker.note_result(value)
+        if event == "found":
+            self.log(f"{self.name}: crop: found {tracker.selector}.")
+        elif event == "missing":
+            self.log(f"{self.name}: crop: {tracker.selector} is not on the page right now; keeping the last region.")
 
     def _webpage_loop(self):
         # Screencast reads the page while Chrome is still drawing it, which
@@ -1429,6 +1503,8 @@ class CameraRuntime:
         # falls permanently out of sync; meanwhile the last good frame keeps the stream at a steady rate.
         pending = set()
         pending_since = 0.0
+        full_ids = set()   # screenshot requests that asked for the whole page (the "pick region" preview)
+        self._crop.reload()
         window_request = None
         window_asked = 0.0
         while not self._stop.is_set():
@@ -1440,11 +1516,20 @@ class CameraRuntime:
                 # Chrome never answered; ask again but still accept the old reply if it turns up.
                 self.log(f"{self.name}: screenshot reply overdue; asking again.")
                 pending_since = 0.0
+            if getattr(self, "_viewport_dirty", False):   # an edited zoom: lay the page out again
+                self._viewport_dirty = False
+                self._apply_viewport(*self._viewport)
             if not pending or pending_since == 0.0:
-                pending.add(self._cdp.send(
-                    "Page.captureScreenshot",
-                    {"format": "jpeg", "quality": 60, "fromSurface": True, "optimizeForSpeed": True},
-                ))
+                shot = {"format": "jpeg", "quality": 60, "fromSurface": True, "optimizeForSpeed": True}
+                clip = self._crop.clip(self._viewport) if self._crop.active else None
+                whole_page = bool(clip) and self._want_full
+                if clip and not whole_page:
+                    shot["clip"] = clip   # Chrome draws only the cropped region, scaled to the stream's size
+                request = self._cdp.send("Page.captureScreenshot", shot)
+                pending.add(request)
+                if whole_page:
+                    self._want_full = False
+                    full_ids = {request}
                 pending_since = now
                 while len(pending) > 4:
                     pending.discard(min(pending))
@@ -1467,10 +1552,15 @@ class CameraRuntime:
                 break
             if message:
                 pending.clear()
+                if message.get("id") in full_ids:   # the uncropped preview: kept aside, never streamed
+                    data = ((message.get("result") or {}).get("data"))
+                    if data:
+                        self.full_jpeg, self.full_jpeg_at = base64.b64decode(data), time.monotonic()
+                    full_ids, message = set(), None
             raw = ((message or {}).get("result") or {}).get("data")
             if raw:
                 self.latest_jpeg = base64.b64decode(raw)
-                if getattr(self, "_follows_window", False):
+                if getattr(self, "_follows_window", False) and not self._crop.active:
                     self._check_viewport(jpeg_size(self.latest_jpeg))
                 if not self._needs_scale and jpeg_size(self.latest_jpeg) not in (None, (self.width, self.height)):
                     # Unexpected frame size: restart the encoder with the scaler so the stream never changes size.
@@ -1486,6 +1576,8 @@ class CameraRuntime:
                 if self.frames == 1:
                     self.log(f"{self.name}: receiving the page.")
                 self._write_frame(self._overlay_frame(self.latest_jpeg))
+            if self._crop.active and not pending:   # between screenshots, so no reply can be swallowed
+                self._look_up_crop()
             decision = self.watchdog.evaluate(time.monotonic()) if getattr(self, "state", "running") == "running" else None
             if decision:
                 self._auto_refresh(decision)

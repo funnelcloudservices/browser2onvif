@@ -41,6 +41,7 @@ Whether it's a live weather radar, flight tracker, status dashboard, or a native
 - **Webpage, App Window & Display Capture:** Stream headless/visible Chrome webpages or any macOS app window or display via native `ScreenCaptureKit` (`b2o-screencap`) with automatic window re-matching and configurable FPS.
 - **Per-camera resolution, frame rate & fit:** each camera's Edit dialog has *Stream quality* settings: 720p, 1080p, 1440p, 4K, 21:9 ultrawide (2560×1080, 3440×1440) or any custom size (320–4096 × 240–2160, rounded to even numbers), 1–30 fps (screen sources 5–30), and **Fit** (keeps the picture's shape, black bars) or **Stretch**. Resolution, frame rate, fit and overlays can be changed on a running camera (it restarts on its own). A visible Chrome window can be dragged to any size: the stream stays at the configured size and the picture is fitted into it. Cameras saved before this keep 1280×720 (10 fps webpage / 15 fps screen).
 - **Auto-refresh (webpage cameras):** each webpage camera's Edit dialog has an *Auto-refresh* section for pages that occasionally stop updating. **Recover from crashes and hangs** (on by default) reloads the page when its renderer crashes ("Aw, Snap") or stops answering, and reopens the browser (in the window position you left it) if it closed; retries back off (now, 10 s, 30 s, 1 min, then every 5 minutes). **Reload when the picture freezes** (off; default 10 minutes) reloads when the page itself has not changed for that long: the clock overlay is ignored, only the page counts. **Reload on a timer** (off; default 60 minutes) reloads every N minutes. Reloads never restart the RTSP / ONVIF servers: the stream keeps serving the last picture. The camera card shows how often and why it auto-refreshed, and every refresh is written to the log. Works the same on macOS, Windows and Docker (headless Chromium); Mac window and display cameras have no page to reload.
+- **Crop & zoom (webpage cameras, opt-in):** show just part of a page (the AirNav map, the Scanner player) scaled to the stream size: a rectangle you drag on a live preview, or a CSS selector that is looked up again after every load / refresh and falls back to the last region, plus a 1-4x page zoom and a new **Fill** fit. Chrome renders only the region, so it works the same on macOS, Windows and Docker. See [Crop & zoom](#crop--zoom-webpage-cameras-optional).
 - **Hardware-Accelerated H.264:** Automatically uses Apple `h264_videotoolbox` for low CPU usage (every Apple Silicon Mac has it; the macOS ffmpeg is a minimal LGPL build without a software H.264 encoder). Windows uses NVENC / QuickSync / AMF and falls back to OpenH264 (`libx264` only in GPL development builds).
 - **Automatic ONVIF & WS-Discovery:** Broadcasts each virtual camera over UDP 3702 (with per-IP rate limiting) so UniFi Protect and other NVRs discover it automatically.
 - **Optional Dedicated LAN IPs:** Assigns each camera its own IP alias on your local subnet so multiple virtual cameras adopt cleanly side-by-side.
@@ -199,6 +200,19 @@ Webpage cameras don't need Screen Recording. Once builds are signed with an Appl
 
 Use `./build_app.sh --no-install` to build `Browser2ONVIF.app` in the project directory without copying it to `/Applications`.
 
+## Crop & zoom (webpage cameras, optional)
+
+Show just part of a page (for example the AirNav map or the Scanner player) scaled up to the stream size. Open a webpage camera, switch on **Crop & zoom** and choose how to pick the region. It is off by default and cameras without it behave exactly as before.
+
+- **Rectangle:** `Left / Top / Width / Height` as a **percentage of the page viewport** (the saved values are fractions from 0 to 1: `x`, `y`, `w`, `h`). Percentages keep working if you change the stream resolution. **Pick region...** shows the page as the running camera sees it and lets you drag a rectangle (start the camera first); **Whole page** resets the fields.
+- **CSS selector:** type a selector such as `#map` or `.player video`. The element's box is looked up again right after every page load and auto-refresh and then every 10 seconds (every 2 seconds until it is found). If the element goes missing, the **last region found** stays in use, and before the first hit the rectangle fields are the fallback. Only the visible part of the element is used (the page is not scrolled for you); the camera card note says whether the selector is currently found.
+- **Zoom (1x to 4x):** a page scale like a browser's Ctrl-plus: the page is laid out in a viewport 1/zoom as large and drawn zoom times bigger, so text and controls get bigger. The rectangle fractions then refer to the zoomed view.
+- **Fit / Stretch / Fill:** when the region has another shape than the stream, **Fit** adds black bars (the whole region stays visible), **Stretch** stretches it, and the new **Fill (trim the edges)** crops the region around its centre to the stream's shape so there are no bars. Fill is for webpage cameras only.
+
+How it works: Chrome itself renders only the cropped region (a DevTools screenshot `clip` at the right scale, so a small region is drawn sharply instead of enlarged afterwards). The same capture path is used on macOS, Windows and Docker. The cropped picture is what the encoder, the overlays, the snapshots and the frozen-picture auto-refresh check see; clocks and logos are drawn on the cropped picture. Screen / window sources have no crop.
+
+Saving a camera is the only thing that writes the settings (`crop` in the camera's `cameras.json` entry, only when the switch is on). Editing the crop or zoom of a running camera applies without restarting it when the stream already scales (visible-window cameras, or one that already had a crop); otherwise the camera restarts on its own, as for a resolution change.
+
 ## Offline alerts
 
 Browser2ONVIF can tell you when a camera needs attention. **Settings > Alerts** is off by default. Turn it on, paste a webhook address (a Home Assistant webhook works directly), press **Save**, then **Send test alert** to check the connection. Nothing is written to your settings file until you press Save.
@@ -310,6 +324,7 @@ Browser2ONVIF includes a built-in, dependency-free update checker (`updater.py`)
 | `camera.py` & `cdp.py` | Chrome CDP & `b2o-screencap` capture runtimes and `ffmpeg` VideoToolbox pipeline |
 | `onvif_server.py`, `rtsp_server.py`, `discovery.py` | Hardened ONVIF SOAP service, RTSP streaming server, and rate-limited WS-Discovery responder |
 | `netutil.py` | Dedicated LAN IP alias management |
+| `crop.py` | Opt-in per-camera crop / zoom for webpage cameras (fractions, selector look-up with fallback, DevTools clip / viewport parameters) |
 | `alerts.py` | Opt-in offline alerts (webhook POST on offline / back online / address lost / refresh storm, debounced, background sender) |
 | `alias_watchdog.py` | Dedicated address watchdog (detects a vanished camera IP, goes offline, re-adds once per 10 minutes, recovers) |
 | `unifi.py` | Optional UniFi Protect adoption check with macOS Keychain & TOFU TLS cert pinning |

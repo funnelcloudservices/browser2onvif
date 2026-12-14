@@ -417,6 +417,7 @@
             <select id="camFit" class="select" aria-label="Fit">
               <option value="fit">Fit (black bars)</option>
               <option value="stretch">Stretch to fill</option>
+              <option value="fill" id="camFitFill">Fill (trim the edges)</option>
             </select>
           </label>
         </div>
@@ -428,7 +429,42 @@
             <input id="camHeight" type="number" inputmode="numeric" min="240" max="2160" step="2" placeholder="1080"></label>
         </div>
         <div id="camStreamHint" class="hint stream-hint">Fit keeps the picture's shape and adds black bars; Stretch fills the whole frame. Higher resolutions and frame rates use more CPU and network bandwidth.</div>
-        <div id="camLiveNote" class="hint stream-hint live-note" hidden>This camera is running. Only resolution, frame rate, fit, overlays and auto-refresh can be changed now. Auto-refresh changes apply at once; the others restart the camera.</div>
+        <div id="camLiveNote" class="hint stream-hint live-note" hidden>This camera is running. Only resolution, frame rate, fit, crop &amp; zoom, overlays and auto-refresh can be changed now. Auto-refresh and crop changes apply at once; the others restart the camera.</div>
+      </div>
+      <div class="crop-section webpage-only" id="cropSection">
+        <label class="setting compact">
+          <div><div class="setting-title">Crop &amp; zoom</div><div class="setting-desc">Show just part of the page (a map, a player) scaled up to the stream size. Off = the whole page, as before.</div></div>
+          <span class="switch"><input id="camCropOn" type="checkbox"><span class="slider"></span></span>
+        </label>
+        <div id="cropFields" class="crop-fields" hidden>
+          <div class="crop-row">
+            <label class="stream-item"><span class="stream-label">Region</span>
+              <select id="camCropMode" class="select" aria-label="Crop mode">
+                <option value="rect">Rectangle (% of the page)</option>
+                <option value="selector">CSS selector (follows the element)</option>
+              </select></label>
+            <label class="stream-item crop-zoom"><span class="stream-label">Zoom (1&ndash;4&times;)</span>
+              <input id="camCropZoom" type="number" inputmode="decimal" min="1" max="4" step="0.1" value="1" aria-label="Zoom"></label>
+          </div>
+          <div id="cropRectRow" class="crop-row">
+            <label class="stream-item"><span class="stream-label">Left %</span><input id="camCropX" type="number" inputmode="decimal" min="0" max="100" step="0.5" value="0"></label>
+            <label class="stream-item"><span class="stream-label">Top %</span><input id="camCropY" type="number" inputmode="decimal" min="0" max="100" step="0.5" value="0"></label>
+            <label class="stream-item"><span class="stream-label">Width %</span><input id="camCropW" type="number" inputmode="decimal" min="1" max="100" step="0.5" value="100"></label>
+            <label class="stream-item"><span class="stream-label">Height %</span><input id="camCropH" type="number" inputmode="decimal" min="1" max="100" step="0.5" value="100"></label>
+          </div>
+          <label id="cropSelRow" class="stream-item" hidden><span class="stream-label">CSS selector (e.g. #map or .player video). The rectangle above is used until the element is found, and as a fallback if it goes missing.</span>
+            <input id="camCropSelector" type="text" maxlength="200" spellcheck="false" placeholder="#map"></label>
+          <div class="crop-actions">
+            <button type="button" id="camCropPick" class="btn btn-secondary">Pick region&hellip;</button>
+            <button type="button" id="camCropReset" class="btn btn-ghost">Whole page</button>
+            <span id="cropNote" class="hint crop-note"></span>
+          </div>
+          <div id="cropPicker" class="crop-picker" hidden>
+            <div id="cropStage" class="crop-stage"><img id="cropImg" alt="The page as the camera sees it" draggable="false"><div id="cropBox" class="crop-box" hidden></div></div>
+            <div class="hint">Drag a rectangle on the picture. Percentages above are filled in; save the camera to apply.</div>
+          </div>
+          <div class="hint">Zoom lays the page out in a smaller window (like Ctrl-plus), so the fractions refer to the zoomed view. Fit adds bars when the region has another shape than the stream; Fill trims its edges instead.</div>
+        </div>
       </div>
       <div class="toggles">
         <label class="setting compact webpage-only">

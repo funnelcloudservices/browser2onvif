@@ -53,7 +53,7 @@ jobs:
                    tests/test_screen_capture.py tests/test_security_hardening.py tests/test_updater.py \
                    tests/smoke_test_ui.py tests/test_windows_port.py tests/test_lgpl_ffmpeg.py \
                    tests/test_docker_support.py tests/test_diagnostics.py tests/test_ui_form_persistence.py tests/test_overlays.py \
-                   tests/test_camera_resolution_fps.py tests/test_ip_pinning.py tests/test_window_ui_state.py tests/test_camera_windows.py tests/test_unifi_adopt.py tests/test_unifi_adoption_status.py tests/test_unifi_adopt_verifying.py tests/test_addr_in_use.py tests/test_macos_signing.py tests/test_auto_refresh.py tests/test_auto_refresh_camera.py tests/test_audio.py tests/test_alias_watchdog.py tests/test_alerts.py tests/test_update_check.py; do
+                   tests/test_camera_resolution_fps.py tests/test_ip_pinning.py tests/test_window_ui_state.py tests/test_camera_windows.py tests/test_unifi_adopt.py tests/test_unifi_adoption_status.py tests/test_unifi_adopt_verifying.py tests/test_addr_in_use.py tests/test_macos_signing.py tests/test_auto_refresh.py tests/test_auto_refresh_camera.py tests/test_audio.py tests/test_alias_watchdog.py tests/test_alerts.py tests/test_update_check.py tests/test_crop.py; do
             echo "::group::$t"; python "$t"; echo "::endgroup::"
           done
           python -m unittest -v tests/test_dmg_packaging.py

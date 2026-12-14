@@ -891,6 +891,8 @@
       b.setAttribute('aria-checked', on ? 'true' : 'false');
     });
     const screen = picker.source !== 'webpage';
+    $('#camFitFill').disabled = screen;   // trimming the edges is a webpage-camera option
+    if (screen && $('#camFit').value === 'fill') $('#camFit').value = 'fit';
     $('#cameraForm').classList.toggle('screen-mode', screen);
     $('#screenFields').hidden = !screen;
     // The frame-rate choices differ: a webpage can run as slow as 1 fps, screen capture starts at 5.
@@ -1314,6 +1316,7 @@
     // With overlays on, the server letterboxes the source into the stream size (Stretch is drawn like Fit),
     // so "contain" matches the NVR picture; "fill" only applies to a Stretch camera's plain stream.
     frame.style.objectFit = $('#camFit').value === 'stretch' && !ovState.some((o) => o.enabled) ? 'fill' : 'contain';
+    if ($('#camFit').value === 'fill' && !ovState.some((o) => o.enabled)) frame.style.objectFit = 'cover';   // Fill trims the edges
     box.classList.toggle('has-frame', on);
     $('#ovFrameHint').hidden = on;
     $('#ovFrameRefresh').hidden = !ovFrameCam;
@@ -1363,6 +1366,7 @@
     $('#ovFrameRefresh').addEventListener('click', loadOvFrame);
     $('#camArFrozen').addEventListener('change', syncAutoRefresh);
     $('#camArTimed').addEventListener('change', syncAutoRefresh);
+    bindCrop();
     $('#camFit').addEventListener('change', () => { if (ovFrameCam) showOvFrame(!$('#ovFrame').hidden); });
     ['#camRes', '#camWidth', '#camHeight'].forEach((sel) => $(sel).addEventListener('input', renderOvPreview));
     $('#camRes').addEventListener('change', renderOvPreview);
@@ -1387,7 +1391,8 @@
     picker.fpsKind = kind === 'webpage' ? 'webpage' : 'screen';
     fillFpsChoices(picker.fpsKind, cam ? cam.fps : 0);
     setResolution(cam && cam.width ? cam.width : 1280, cam && cam.height ? cam.height : 720);
-    $('#camFit').value = cam && cam.fit === 'stretch' ? 'stretch' : 'fit';
+    $('#camFit').value = cam && (cam.fit === 'stretch' || cam.fit === 'fill') ? cam.fit : 'fit';
+    fillCrop(cam);
     // A running camera can only have its stream quality changed (saving restarts it); everything else is locked.
     const live = !!(cam && isActive(cam));
     $('#cameraForm').classList.toggle('live-edit', live);
@@ -1422,7 +1427,7 @@
     const name = $('#camName').value.trim();
     const dedicated = $('#camDedicated').checked;
     if (kind === 'webpage') {
-      const body = Object.assign({ name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated, overlays: overlayBody() }, autoRefreshBody(), streamBody(), audioBody());
+      const body = Object.assign({ name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated, overlays: overlayBody() }, autoRefreshBody(), streamBody(), audioBody(), cropBody());
       if (!body.name || !body.url) throw new Error('Name and webpage are both required.');
       return body;
     }
@@ -1447,6 +1452,125 @@
     const info = (lastState && lastState.audio) || { available: true };
     $('#camAudioDesc').textContent = info.available ? 'Send this page’s sound with the video (AAC). Off = video only, as before.'
       : (info.reason || 'Audio is not supported here yet.') + ' Video still works.';
+  }
+
+  // ---------- crop & zoom (webpage cameras) ----------
+  const cropPick = { camId: null, seq: 0 };
+  const pct = (fraction) => Math.round(fraction * 10000) / 100;
+
+  function syncCropFields() {
+    $('#cropFields').hidden = !$('#camCropOn').checked;
+    const selector = $('#camCropMode').value === 'selector';
+    $('#cropSelRow').hidden = !selector;
+  }
+
+  function fillCrop(cam) {
+    const c = (cam && cam.crop) || null;
+    $('#camCropOn').checked = !!c;
+    $('#camCropMode').value = c && c.mode === 'selector' ? 'selector' : 'rect';
+    $('#camCropX').value = c ? pct(c.x) : 0;
+    $('#camCropY').value = c ? pct(c.y) : 0;
+    $('#camCropW').value = c ? pct(c.w) : 100;
+    $('#camCropH').value = c ? pct(c.h) : 100;
+    $('#camCropZoom').value = c ? c.zoom : 1;
+    $('#camCropSelector').value = c && c.selector ? c.selector : '';
+    $('#cropNote').textContent = cam && cam.crop_note ? cam.crop_note : '';
+    $('#cropPicker').hidden = true;
+    cropPick.camId = cam && isActive(cam) ? cam.id : null;
+    syncCropFields();
+  }
+
+  // Crop is stored as fractions (0..1) of the page; the form shows percentages. Sent only when the switch is on.
+  function cropBody() {
+    if (!$('#camCropOn').checked) return { crop: null };
+    const num = (sel, label, low, high) => {
+      const value = Number($(sel).value);
+      if (!Number.isFinite(value) || value < low || value > high) throw new Error(label + ' must be between ' + low + ' and ' + high + '.');
+      return value;
+    };
+    const x = num('#camCropX', 'Left', 0, 100);
+    const y = num('#camCropY', 'Top', 0, 100);
+    const w = num('#camCropW', 'Width', 1, 100);
+    const h = num('#camCropH', 'Height', 1, 100);
+    if (x + w > 100.01 || y + h > 100.01) throw new Error('The crop region must stay inside the page (left + width and top + height at most 100%).');
+    const crop = { mode: $('#camCropMode').value, x: x / 100, y: y / 100, w: w / 100, h: h / 100, zoom: num('#camCropZoom', 'Zoom', 1, 4) };
+    if (crop.mode === 'selector') {
+      crop.selector = $('#camCropSelector').value.trim();
+      if (!crop.selector) throw new Error('Enter a CSS selector, or switch the crop to a rectangle.');
+    }
+    return { crop };
+  }
+
+  function showCropBox(rect) {
+    const box = $('#cropBox');
+    box.hidden = !rect;
+    if (!rect) return;
+    box.style.left = rect.x * 100 + '%';
+    box.style.top = rect.y * 100 + '%';
+    box.style.width = rect.w * 100 + '%';
+    box.style.height = rect.h * 100 + '%';
+  }
+
+  // Drag a rectangle on the page picture. Fractions come from the picture's rendered box at the moment of the drag.
+  function initCropPicker() {
+    const stage = $('#cropStage');
+    let start = null;
+    const point = (event) => {
+      const rect = $('#cropImg').getBoundingClientRect();
+      return { x: Math.max(0, Math.min(1, (event.clientX - rect.left) / (rect.width || 1))),
+               y: Math.max(0, Math.min(1, (event.clientY - rect.top) / (rect.height || 1))) };
+    };
+    const rectOf = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) });
+    stage.addEventListener('pointerdown', (event) => {
+      start = point(event);
+      stage.setPointerCapture(event.pointerId);
+      showCropBox(rectOf(start, start));
+    });
+    stage.addEventListener('pointermove', (event) => { if (start) showCropBox(rectOf(start, point(event))); });
+    const finish = (event) => {
+      if (!start) return;
+      const rect = rectOf(start, point(event));
+      start = null;
+      if (rect.w < 0.01 || rect.h < 0.01) { showCropBox(null); return; }
+      $('#camCropX').value = pct(rect.x);
+      $('#camCropY').value = pct(rect.y);
+      $('#camCropW').value = pct(rect.w);
+      $('#camCropH').value = pct(rect.h);
+      showCropBox(rect);
+    };
+    stage.addEventListener('pointerup', finish);
+    stage.addEventListener('pointercancel', () => { start = null; });
+  }
+
+  function pickCropRegion() {
+    const note = $('#cropNote');
+    if (!cropPick.camId) { note.textContent = 'Start this camera first: the picture to draw on comes from its live page.'; return; }
+    const seq = ++cropPick.seq;
+    note.textContent = 'Loading the page picture…';
+    const img = new Image();
+    img.onload = () => {
+      if (seq !== cropPick.seq) return;
+      $('#cropImg').src = img.src;
+      $('#cropPicker').hidden = false;
+      note.textContent = '';
+      showCropBox($('#camCropOn').checked ? { x: Number($('#camCropX').value) / 100, y: Number($('#camCropY').value) / 100,
+        w: Number($('#camCropW').value) / 100, h: Number($('#camCropH').value) / 100 } : null);
+    };
+    img.onerror = () => { if (seq === cropPick.seq) note.textContent = 'No live picture yet. Wait for the page to load, then try again.'; };
+    img.src = snapshotUrl(cropPick.camId) + '&full=1';
+  }
+
+  function bindCrop() {
+    $('#camCropOn').addEventListener('change', syncCropFields);
+    $('#camCropMode').addEventListener('change', syncCropFields);
+    $('#camCropPick').addEventListener('click', pickCropRegion);
+    $('#camCropReset').addEventListener('click', () => {
+      ['#camCropX', '#camCropY'].forEach((sel) => { $(sel).value = 0; });
+      ['#camCropW', '#camCropH'].forEach((sel) => { $(sel).value = 100; });
+      $('#camCropZoom').value = 1;
+      showCropBox(null);
+    });
+    initCropPicker();
   }
 
   function streamBody() {

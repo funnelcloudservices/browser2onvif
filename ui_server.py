@@ -57,6 +57,7 @@ import alias_watchdog  # noqa: E402
 import auto_refresh  # noqa: E402
 import alerts  # noqa: E402
 import audio  # noqa: E402
+import crop  # noqa: E402
 import platform_compat  # noqa: E402
 import ui_state  # noqa: E402
 import unifi  # noqa: E402
@@ -320,6 +321,8 @@ class Controller:
                 "width": camera.stream_size(spec)[0],
                 "height": camera.stream_size(spec)[1],
                 "fit": camera.stream_fit(spec),
+                "crop": crop.safe_crop(spec.get("crop")) if kind == "webpage" else None,
+                "crop_note": runtime._crop.status() if (runtime and live and getattr(runtime, "_crop", None)) else "",
                 "display_id": spec.get("display_id") if kind == "display" else None,
                 "display_name": spec.get("display_name", "") if kind == "display" else "",
                 "window_id": spec.get("window_id") if kind == "window" else None,
@@ -428,8 +431,14 @@ class Controller:
         if fps is not None:
             spec["fps"] = fps
         fit = camera.clean_fit(body)
+        if fit == "fill" and kind != "webpage":
+            raise ValueError("Fill (trim the edges) is only available for webpage cameras.")
         if fit:
             spec["fit"] = fit
+        if kind == "webpage":
+            cropped = crop.clean_crop(body.get("crop"))   # opt-in: stored only when the user saved one
+            if cropped:
+                spec["crop"] = cropped
 
     @staticmethod
     def clean_screen_spec(body, kind, camera_id=None):
@@ -554,8 +563,10 @@ class Controller:
                 updated["assigned_ip"] = spec["assigned_ip"]   # keep the pinned address across edits
             if live and not self.stream_only_change(spec, updated):
                 raise RuntimeError("Stop this camera before changing its source, name or network settings. "
-                                   "Resolution, frame rate, fit, overlays, auto-refresh and audio can be changed while it runs.")
+                                   "Resolution, frame rate, fit, crop, overlays, auto-refresh and audio can be changed while it runs.")
             auto_only = live and self.auto_refresh_only_change(spec, updated)
+            crop_only = bool(live and spec.get("crop") != updated.get("crop") and self.crop_only_change(spec, updated)
+                             and getattr(runtime, "can_apply_crop", lambda _spec: False)(updated))
             cameras = self.config["cameras"]
             for index, item in enumerate(cameras):
                 if item["id"] == camera_id:
@@ -564,6 +575,8 @@ class Controller:
         self.log(f"Saved {updated['name']}.")
         if live and auto_only:
             runtime.apply_auto_refresh(updated)   # auto-refresh settings need no restart: the stream is not touched
+        elif crop_only:
+            runtime.apply_crop(updated)           # crop / zoom: the capture loop picks it up, the stream keeps running
         elif live:
             # Resolution / frame rate / fit apply on a clean restart of just this camera (same address and ports).
             self.background(self.restart, updated, name=f"restart-{updated['name']}")
@@ -599,7 +612,13 @@ class Controller:
         overlays.delete_asset(name)
         self.log("Deleted an overlay image.")
 
-    STREAM_KEYS = ("width", "height", "fps", "fit", "overlays", "audio", "audio_gain_db") + auto_refresh.KEYS
+    STREAM_KEYS = ("width", "height", "fps", "fit", "overlays", "audio", "audio_gain_db", "crop") + auto_refresh.KEYS
+
+    @staticmethod
+    def crop_only_change(old, new):
+        """True when the two entries differ only in the crop / zoom (applied in place on a live camera)."""
+        keys = (set(old) | set(new)) - {"crop"}
+        return all(old.get(key) == new.get(key) for key in keys)
 
     @staticmethod
     def auto_refresh_only_change(old, new):
@@ -1706,6 +1725,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(404, "No camera with that id.")
             runtime = ctl.runtimes.get(match.group(1))
             running = bool(runtime and runtime.state == "running")
+            if query.get("full") == ["1"]:   # the whole page, for the crop "pick region" preview
+                ask = getattr(runtime, "request_full_frame", None) if running else None
+                frame = ask() if ask else b""
+                if not frame:
+                    return self._error(404, "No live frame yet. Start the camera to pick a region on its picture.")
+                return self._send(200, frame, "image/jpeg")
             if query.get("raw") == ["1"]:   # the clean frame (no overlays) the Overlays editor draws behind its preview
                 frame = (getattr(runtime, "raw_jpeg", b"") or getattr(runtime, "latest_jpeg", b"")) if running else b""
                 if not frame:
