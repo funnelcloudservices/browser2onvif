@@ -597,6 +597,17 @@ input::placeholder { color: var(--text-3); }
 .live-note[hidden] { display: none; }
 .modal-card.live-edit .cap-list, .modal-card.live-edit .source-switch { pointer-events: none; opacity: 0.55; }
 .res-badge { font-variant-numeric: tabular-nums; }
+/* Sign-in window and "After page load" steps (webpage cameras) */
+.login-section, .actions-section { margin-top: 14px; }
+.act-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.act-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 8px; border: 1px solid var(--border, #2a3340); border-radius: 8px; }
+.act-num { color: var(--text-3); font-size: 12px; min-width: 18px; text-align: right; }
+.act-type { font-size: 12px; font-weight: 600; min-width: 64px; }
+.act-row input[type="text"], .act-row input[type="number"], .act-row textarea { min-width: 0; flex: 1 1 140px; }
+.act-row input[type="number"] { flex: 0 0 84px; }
+.act-row textarea { min-height: 54px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+.act-btns { display: flex; gap: 2px; margin-left: auto; }
+.act-btns button { min-width: 28px; }
 /* Per-camera crop & zoom (webpage cameras) */
 .crop-section { margin-top: 14px; }
 .crop-fields[hidden], .crop-picker[hidden], #cropSelRow[hidden] { display: none; }

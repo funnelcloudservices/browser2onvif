@@ -22,6 +22,7 @@ import app_core
 import camera
 import copy
 import overlays
+import page_actions
 import platform_compat
 import updater
 
@@ -375,6 +376,8 @@ def _redact(value, key, terms):
         return value if value == "" else REDACTED
     if name and _HOST_KEY.search(name) and isinstance(value, str) and value:
         return "[REDACTED_HOST]"
+    if name == "actions" and isinstance(value, list):
+        return page_actions.summary(value)   # step types only: selectors and CSS can name the site
     if name == "overlays" and isinstance(value, list):
         return overlays.summary(value)   # counts and types only: overlay text and image names can be personal
     if isinstance(value, dict):

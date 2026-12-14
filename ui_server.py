@@ -58,6 +58,7 @@ import auto_refresh  # noqa: E402
 import alerts  # noqa: E402
 import audio  # noqa: E402
 import crop  # noqa: E402
+import page_actions  # noqa: E402
 import platform_compat  # noqa: E402
 import ui_state  # noqa: E402
 import unifi  # noqa: E402
@@ -74,7 +75,7 @@ STATIC = {
 OVERLAY_ASSET_PATH = re.compile(r"^/api/overlays/assets/([^/]{1,120})$")
 OVERLAY_UPLOAD_LIMIT = 8 * 1024 * 1024   # JSON body with a base64 image of up to overlays.ASSET_MAX_BYTES
 ADOPT_CAMERA_PATH = re.compile(r"^/api/cameras/([0-9a-fA-F-]{8,64})/adopt-unifi$")
-CAMERA_PATH = re.compile(r"^/api/cameras/([0-9a-fA-F-]{8,64})(?:/(start|stop|restart|snapshot))?$")
+CAMERA_PATH = re.compile(r"^/api/cameras/([0-9a-fA-F-]{8,64})(?:/(start|stop|restart|snapshot|login))?$")
 ACTIVE = ("starting", "running")
 SOURCE_LABEL = {"webpage": "Webpage", "window": "App Window", "display": "Display"}
 SCREEN_FPS_CHOICES = (5, 10, 15, 24, 30)
@@ -228,6 +229,8 @@ class Controller:
         if app_core.LOAD_WARNING:
             self.log(app_core.LOAD_WARNING)
         self.closed = False
+        self.login_windows = {}                     # camera id -> {"process", "was_running"}: visible sign-in browsers
+        self.login_lock = threading.Lock()
         self.apply_onvif_credentials()
 
     # ---- logging / events -------------------------------------------------
@@ -322,6 +325,8 @@ class Controller:
                 "height": camera.stream_size(spec)[1],
                 "fit": camera.stream_fit(spec),
                 "crop": crop.safe_crop(spec.get("crop")) if kind == "webpage" else None,
+                "actions": (page_actions.safe_actions(spec.get("actions")) or []) if kind == "webpage" else [],
+                "login_window": self.login_window_open(spec["id"]),
                 "crop_note": runtime._crop.status() if (runtime and live and getattr(runtime, "_crop", None)) else "",
                 "display_id": spec.get("display_id") if kind == "display" else None,
                 "display_name": spec.get("display_name", "") if kind == "display" else "",
@@ -375,6 +380,7 @@ class Controller:
             "platform": platform_compat.platform_info(),
             "overlays": dict(zip(("available", "reason"), overlays.available())),
             "audio": dict(zip(("available", "reason"), audio.supported("webpage", camera.screencap_path()))),
+            "login_window": dict(zip(("available", "reason"), camera.login_window_supported())),
         }
         if include_logs:
             data["logs"] = list(self.logs)
@@ -439,6 +445,9 @@ class Controller:
             cropped = crop.clean_crop(body.get("crop"))   # opt-in: stored only when the user saved one
             if cropped:
                 spec["crop"] = cropped
+            steps = page_actions.clean_actions(body.get("actions"))   # opt-in "after page load" steps
+            if steps:
+                spec["actions"] = steps
 
     @staticmethod
     def clean_screen_spec(body, kind, camera_id=None):
@@ -565,8 +574,11 @@ class Controller:
                 raise RuntimeError("Stop this camera before changing its source, name or network settings. "
                                    "Resolution, frame rate, fit, crop, overlays, auto-refresh and audio can be changed while it runs.")
             auto_only = live and self.auto_refresh_only_change(spec, updated)
-            crop_only = bool(live and spec.get("crop") != updated.get("crop") and self.crop_only_change(spec, updated)
-                             and getattr(runtime, "can_apply_crop", lambda _spec: False)(updated))
+            changed_crop = spec.get("crop") != updated.get("crop")
+            changed_actions = spec.get("actions") != updated.get("actions")
+            crop_only = bool(live and (changed_crop or changed_actions) and self.crop_only_change(spec, updated)
+                             and hasattr(runtime, "apply_actions")
+                             and (not changed_crop or getattr(runtime, "can_apply_crop", lambda _spec: False)(updated)))
             cameras = self.config["cameras"]
             for index, item in enumerate(cameras):
                 if item["id"] == camera_id:
@@ -575,8 +587,11 @@ class Controller:
         self.log(f"Saved {updated['name']}.")
         if live and auto_only:
             runtime.apply_auto_refresh(updated)   # auto-refresh settings need no restart: the stream is not touched
-        elif crop_only:
-            runtime.apply_crop(updated)           # crop / zoom: the capture loop picks it up, the stream keeps running
+        elif crop_only:                           # crop / zoom / page actions: the capture loop picks them up, no restart
+            if changed_crop:
+                runtime.apply_crop(updated)
+            if changed_actions:
+                runtime.apply_actions(updated)
         elif live:
             # Resolution / frame rate / fit apply on a clean restart of just this camera (same address and ports).
             self.background(self.restart, updated, name=f"restart-{updated['name']}")
@@ -612,12 +627,12 @@ class Controller:
         overlays.delete_asset(name)
         self.log("Deleted an overlay image.")
 
-    STREAM_KEYS = ("width", "height", "fps", "fit", "overlays", "audio", "audio_gain_db", "crop") + auto_refresh.KEYS
+    STREAM_KEYS = ("width", "height", "fps", "fit", "overlays", "audio", "audio_gain_db", "crop", "actions") + auto_refresh.KEYS
 
     @staticmethod
     def crop_only_change(old, new):
-        """True when the two entries differ only in the crop / zoom (applied in place on a live camera)."""
-        keys = (set(old) | set(new)) - {"crop"}
+        """True when the two entries differ only in the crop / zoom / page actions (applied in place on a live camera)."""
+        keys = (set(old) | set(new)) - {"crop", "actions"}
         return all(old.get(key) == new.get(key) for key in keys)
 
     @staticmethod
@@ -636,6 +651,7 @@ class Controller:
         spec = self.find(camera_id)
         if not spec:
             raise LookupError("No camera with that id.")
+        self.close_login_window(camera_id)
         self.stop_many([spec])
         with self.lock:
             self.config["cameras"] = [item for item in self.config["cameras"] if item["id"] != camera_id]
@@ -686,11 +702,77 @@ class Controller:
         if message:
             raise RuntimeError(message)
 
+    # ---- sign-in window: this camera's profile in a visible Chrome ----
+    def login_window_open(self, camera_id):
+        if not hasattr(self, "login_lock"):      # a bare Controller built without __init__ (test harnesses)
+            return False
+        with self.login_lock:
+            entry = self.login_windows.get(camera_id)
+            return bool(entry and entry["process"].poll() is None)
+
+    def open_login_window(self, camera_id):
+        """Open the camera's own Chrome profile in a normal window so the user can sign in. A running camera is stopped
+        first (one Chrome per profile) and started again when the window is closed."""
+        spec = self.find(camera_id)
+        if not spec:
+            raise LookupError("No camera with that id.")
+        if camera.source_type(spec) != "webpage":
+            raise ValueError("Only webpage cameras have a saved login.")
+        supported, reason = camera.login_window_supported()
+        if not supported:
+            raise RuntimeError(reason)
+        if self.login_window_open(camera_id):
+            return {"open": True}
+        runtime = self.runtimes.get(camera_id)
+        was_running = bool(runtime and runtime.state in ("starting", "running", "error"))
+        if was_running:
+            self.stop_many([spec])
+        process = camera.launch_login_window(spec, self.log)
+        with self.login_lock:
+            self.login_windows[camera_id] = {"process": process, "was_running": was_running}
+        self.log(f"Opened the login window for {spec['name']}. Sign in, then close the window"
+                 + ("; the camera starts again by itself." if was_running else "."))
+        threading.Thread(target=self._watch_login_window, args=(camera_id, process), name="login-window", daemon=True).start()
+        return {"open": True, "was_running": was_running}
+
+    def _watch_login_window(self, camera_id, process):
+        try:
+            process.wait()
+        except Exception:  # noqa: BLE001
+            pass
+        with self.login_lock:
+            entry = self.login_windows.get(camera_id)
+            if not entry or entry["process"] is not process:
+                return
+            del self.login_windows[camera_id]
+        spec = self.find(camera_id)
+        if not spec:
+            return
+        self.log(f"The login window for {spec['name']} was closed; its sign-in is saved in the camera's profile.")
+        if entry["was_running"] and not self.closed:
+            try:
+                self.start_many([spec])
+            except Exception as error:  # noqa: BLE001
+                self.log(f"Could not start {spec['name']} again: {error}")
+
+    def close_login_window(self, camera_id):
+        with self.login_lock:
+            entry = self.login_windows.get(camera_id)
+        if entry:
+            camera._kill_group(entry["process"])   # SIGTERM first: Chrome exits cleanly and writes the cookies
+        return {"open": False}
+
     def start_many(self, specs):
         message = self.expiry_block() or self.instance_block
         if message:   # also covers start-on-open and any other caller; nothing is started or changed
             self.log(message)
             return
+        busy = [spec for spec in specs if self.login_window_open(spec["id"])]
+        if busy:   # one Chrome per profile: the camera starts by itself when its login window is closed
+            self.log("Close the login window first: " + ", ".join(spec["name"] for spec in busy) + ".")
+            specs = [spec for spec in specs if spec not in busy]
+            if not specs:
+                return
         # start_lock keeps two starts from picking the same free address. The controller lock is
         # only held for quick bookkeeping, so the UI never freezes behind pings or the admin prompt.
         with self.start_lock:
@@ -1486,6 +1568,8 @@ class Controller:
             return
         self.closed = True
         try:
+            for camera_id in list(getattr(self, "login_windows", {})):
+                self.close_login_window(camera_id)
             self.stop_many(self.cameras())
         finally:
             try:
@@ -1883,6 +1967,11 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=_shutdown, args=(ctl, self.httpd), name="shutdown", daemon=True).start()
             return None
         match = CAMERA_PATH.match(path)
+        if match and match.group(2) == "login":
+            action = str(body.get("action") or "open") if isinstance(body, dict) else "open"
+            if action not in ("open", "close"):
+                raise ValueError("action must be 'open' or 'close'.")
+            return self._json(200, ctl.close_login_window(match.group(1)) if action == "close" else ctl.open_login_window(match.group(1)))
         if match and match.group(2) in ("start", "stop", "restart"):
             spec = ctl.find(match.group(1))
             if not spec:

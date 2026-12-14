@@ -429,7 +429,7 @@
             <input id="camHeight" type="number" inputmode="numeric" min="240" max="2160" step="2" placeholder="1080"></label>
         </div>
         <div id="camStreamHint" class="hint stream-hint">Fit keeps the picture's shape and adds black bars; Stretch fills the whole frame. Higher resolutions and frame rates use more CPU and network bandwidth.</div>
-        <div id="camLiveNote" class="hint stream-hint live-note" hidden>This camera is running. Only resolution, frame rate, fit, crop &amp; zoom, overlays and auto-refresh can be changed now. Auto-refresh and crop changes apply at once; the others restart the camera.</div>
+        <div id="camLiveNote" class="hint stream-hint live-note" hidden>This camera is running. Only resolution, frame rate, fit, crop &amp; zoom, page actions, overlays and auto-refresh can be changed now. Auto-refresh, crop and page-action changes apply at once; the others restart the camera.</div>
       </div>
       <div class="crop-section webpage-only" id="cropSection">
         <label class="setting compact">
@@ -464,6 +464,31 @@
             <div class="hint">Drag a rectangle on the picture. Percentages above are filled in; save the camera to apply.</div>
           </div>
           <div class="hint">Zoom lays the page out in a smaller window (like Ctrl-plus), so the fractions refer to the zoomed view. Fit adds bars when the region has another shape than the stream; Fill trims its edges instead.</div>
+        </div>
+      </div>
+      <div class="login-section webpage-only" id="loginSection">
+        <div class="setting-title">Sign-in</div>
+        <div class="setting-desc">Sign in once and the camera stays signed in. Each camera keeps its own browser profile (cookies and site data) in the app's data folder, so it survives restarts, auto-refresh and app updates. Passwords are typed into the browser window only; Browser2ONVIF never sees or saves them.</div>
+        <div class="crop-actions">
+          <button type="button" id="camLoginOpen" class="btn btn-secondary">Open login window</button>
+          <span id="camLoginNote" class="hint crop-note"></span>
+        </div>
+      </div>
+      <div class="actions-section webpage-only" id="actionsSection">
+        <div class="setting-title">After page load</div>
+        <div class="setting-desc">Optional steps run in order after the page loads and after every auto-refresh: dismiss a cookie banner, scroll to a map, hide an ad. A step that fails or times out is logged and skipped; the video keeps running meanwhile. Off when the list is empty.</div>
+        <div id="actList" class="act-list"></div>
+        <div class="crop-actions">
+          <select id="actAddType" class="select" aria-label="Step type">
+            <option value="click">Click</option>
+            <option value="scroll">Scroll</option>
+            <option value="wait">Wait</option>
+            <option value="key">Press key</option>
+            <option value="hide">Hide element</option>
+            <option value="css">Custom CSS</option>
+          </select>
+          <button type="button" id="actAdd" class="btn btn-secondary">+ Add step</button>
+          <span id="actNote" class="hint crop-note"></span>
         </div>
       </div>
       <div class="toggles">

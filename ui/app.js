@@ -1367,6 +1367,8 @@
     $('#camArFrozen').addEventListener('change', syncAutoRefresh);
     $('#camArTimed').addEventListener('change', syncAutoRefresh);
     bindCrop();
+    $('#actAdd').addEventListener('click', addAction);
+    $('#camLoginOpen').addEventListener('click', toggleLogin);
     $('#camFit').addEventListener('change', () => { if (ovFrameCam) showOvFrame(!$('#ovFrame').hidden); });
     ['#camRes', '#camWidth', '#camHeight'].forEach((sel) => $(sel).addEventListener('input', renderOvPreview));
     $('#camRes').addEventListener('change', renderOvPreview);
@@ -1393,6 +1395,8 @@
     setResolution(cam && cam.width ? cam.width : 1280, cam && cam.height ? cam.height : 720);
     $('#camFit').value = cam && (cam.fit === 'stretch' || cam.fit === 'fill') ? cam.fit : 'fit';
     fillCrop(cam);
+    fillActions(cam);
+    fillLogin(cam);
     // A running camera can only have its stream quality changed (saving restarts it); everything else is locked.
     const live = !!(cam && isActive(cam));
     $('#cameraForm').classList.toggle('live-edit', live);
@@ -1427,7 +1431,7 @@
     const name = $('#camName').value.trim();
     const dedicated = $('#camDedicated').checked;
     if (kind === 'webpage') {
-      const body = Object.assign({ name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated, overlays: overlayBody() }, autoRefreshBody(), streamBody(), audioBody(), cropBody());
+      const body = Object.assign({ name, url: $('#camUrl').value.trim(), headless: $('#camHeadless').checked, view_only: $('#camViewOnly').checked, dedicated_ip: dedicated, overlays: overlayBody() }, autoRefreshBody(), streamBody(), audioBody(), cropBody(), actionsBody());
       if (!body.name || !body.url) throw new Error('Name and webpage are both required.');
       return body;
     }
@@ -1452,6 +1456,127 @@
     const info = (lastState && lastState.audio) || { available: true };
     $('#camAudioDesc').textContent = info.available ? 'Send this page’s sound with the video (AAC). Off = video only, as before.'
       : (info.reason || 'Audio is not supported here yet.') + ' Video still works.';
+  }
+
+  // ---------- sign-in window and "After page load" steps (webpage cameras) ----------
+  const ACT_MAX = 20;
+  const ACT_LABELS = { click: 'Click', scroll: 'Scroll', wait: 'Wait', key: 'Press key', hide: 'Hide', css: 'CSS' };
+  const ACT_KEYS = ['Enter', 'Escape', 'Tab', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', 'Backspace'];
+  let actState = [];
+
+  function actField(step, name, attrs) {
+    const input = document.createElement(attrs.tag || 'input');
+    if (!attrs.tag) input.type = attrs.type || 'text';
+    Object.keys(attrs.props || {}).forEach((key) => { input[key] = attrs.props[key]; });
+    input.setAttribute('aria-label', attrs.label);
+    input.placeholder = attrs.placeholder || '';
+    input.value = step[name] === undefined ? '' : String(attrs.fromStep ? attrs.fromStep(step[name]) : step[name]);
+    input.addEventListener('input', () => {
+      const text = input.value.trim();
+      if (text === '') delete step[name];
+      else step[name] = attrs.toStep ? attrs.toStep(text) : text;
+    });
+    return input;
+  }
+
+  function actRow(step, index) {
+    const row = document.createElement('div');
+    row.className = 'act-row';
+    const num = document.createElement('span');
+    num.className = 'act-num';
+    num.textContent = String(index + 1);
+    const type = document.createElement('span');
+    type.className = 'act-type';
+    type.textContent = ACT_LABELS[step.type] || step.type;
+    row.append(num, type);
+    const seconds = { type: 'number', props: { min: 0.1, max: 30, step: 0.1 }, fromStep: (ms) => ms / 1000, toStep: (s) => Math.round(Number(s) * 1000) };
+    if (step.type === 'click') {
+      row.append(actField(step, 'selector', { label: 'CSS selector', placeholder: 'CSS selector, e.g. #accept-cookies' }),
+        actField(step, 'timeout_ms', Object.assign({ label: 'Wait up to (seconds)', placeholder: 'wait s' }, seconds, { props: { min: 0.5, max: 20, step: 0.5 } })));
+    } else if (step.type === 'scroll') {
+      const int = { type: 'number', props: { min: 0, max: 100000, step: 1 }, toStep: (v) => Math.round(Number(v)) };
+      row.append(actField(step, 'selector', { label: 'CSS selector to scroll to', placeholder: 'scroll to selector, or x / y' }),
+        actField(step, 'x', Object.assign({ label: 'Scroll x', placeholder: 'x' }, int)),
+        actField(step, 'y', Object.assign({ label: 'Scroll y', placeholder: 'y' }, int)));
+    } else if (step.type === 'wait') {
+      row.append(actField(step, 'ms', Object.assign({ label: 'Wait (seconds)', placeholder: 'seconds' }, seconds)));
+    } else if (step.type === 'key') {
+      const field = actField(step, 'key', { label: 'Key', placeholder: 'Enter, Escape, Tab, a, 1 ...' });
+      field.setAttribute('list', 'actKeyList');
+      row.append(field);
+    } else if (step.type === 'hide') {
+      row.append(actField(step, 'selector', { label: 'CSS selector to hide', placeholder: 'CSS selector, e.g. .cookie-banner' }));
+    } else if (step.type === 'css') {
+      row.append(actField(step, 'css', { tag: 'textarea', label: 'Custom CSS', placeholder: 'e.g. header { display: none !important }', props: { rows: 2, maxLength: 4000 } }));
+    }
+    const buttons = document.createElement('div');
+    buttons.className = 'act-btns';
+    const button = (text, label, disabled, handler) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn btn-ghost';
+      b.textContent = text;
+      b.setAttribute('aria-label', label);
+      b.disabled = disabled;
+      b.addEventListener('click', handler);
+      return b;
+    };
+    buttons.append(
+      button('\u2191', 'Move step up', index === 0, () => { actState.splice(index - 1, 0, actState.splice(index, 1)[0]); renderActions(); }),
+      button('\u2193', 'Move step down', index === actState.length - 1, () => { actState.splice(index + 1, 0, actState.splice(index, 1)[0]); renderActions(); }),
+      button('\u2715', 'Remove step', false, () => { actState.splice(index, 1); renderActions(); }));
+    row.append(buttons);
+    return row;
+  }
+
+  function renderActions() {
+    $('#actList').replaceChildren(...actState.map(actRow));
+    $('#actAdd').disabled = actState.length >= ACT_MAX;
+    $('#actNote').textContent = actState.length ? actState.length + ' of ' + ACT_MAX + ' steps' : '';
+  }
+
+  function fillActions(cam) {
+    actState = cam && Array.isArray(cam.actions) ? JSON.parse(JSON.stringify(cam.actions)) : [];
+    if (!$('#actKeyList')) {
+      const list = document.createElement('datalist');
+      list.id = 'actKeyList';
+      ACT_KEYS.forEach((name) => { const o = document.createElement('option'); o.value = name; list.append(o); });
+      document.body.append(list);
+    }
+    renderActions();
+  }
+
+  // Sent as null when empty, so a camera with no steps keeps its old cameras.json shape.
+  function actionsBody() {
+    return { actions: actState.length ? actState.map((s) => Object.assign({}, s)) : null };
+  }
+
+  function addAction() {
+    if (actState.length >= ACT_MAX) return;
+    actState.push({ type: $('#actAddType').value });
+    renderActions();
+  }
+
+  function fillLogin(cam) {
+    const info = (lastState && lastState.login_window) || { available: true, reason: '' };
+    const button = $('#camLoginOpen');
+    const open = !!(cam && cam.login_window);
+    button.textContent = open ? 'Close login window' : 'Open login window';
+    button.disabled = !cam || !info.available;
+    $('#camLoginNote').textContent = !cam ? 'Save the camera first, then open its login window.'
+      : (!info.available ? info.reason : (open ? 'The window is open: sign in, then close it.' : (isActive(cam) ? 'The camera pauses while the window is open.' : '')));
+  }
+
+  async function toggleLogin() {
+    const id = editingId;
+    if (!id) return;
+    const cam = lastState && (lastState.cameras || []).find((c) => c.id === id);
+    const action = cam && cam.login_window ? 'close' : 'open';
+    const result = await run(() => api('/api/cameras/' + id + '/login', { method: 'POST', body: { action } }), action === 'open' ? 'Login window opened' : 'Login window closed');
+    if (result) {
+      if (cam) cam.login_window = action === 'open';
+      fillLogin(cam);
+    }
   }
 
   // ---------- crop & zoom (webpage cameras) ----------

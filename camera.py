@@ -25,6 +25,7 @@ import audio
 import camera_windows
 import cdp
 import crop
+import page_actions
 import netutil
 import onvif_server
 import overlays
@@ -641,6 +642,7 @@ class CameraRuntime:
         self._follows_window = headed
         self._needs_scale = self.source_type != "webpage" or headed
         self._configure_crop(spec)
+        self._configure_actions(spec)
         self._needs_scale = self._needs_scale or self._crop.active   # a cropped frame is never the stream's size
 
     zoom = 1.0                 # page scale of the saved crop (1 = none); read by _apply_viewport
@@ -655,6 +657,37 @@ class CameraRuntime:
         if tracker is None:
             tracker = self.__dict__["_crop_tracker"] = crop.CropTracker()
         return tracker
+
+    @property
+    def _actions(self):
+        """This camera's page-action runner (no steps until some are saved; created on first use)."""
+        runner = self.__dict__.get("_actions_runner")
+        if runner is None:
+            runner = self.__dict__["_actions_runner"] = page_actions.ActionRun(log=lambda message: self.log(f"{self.name}: {message}"))
+        return runner
+
+    def _configure_actions(self, spec):
+        """Opt-in "after page load" steps (page_actions.py). Only webpage cameras have them; a bad entry means none."""
+        steps = page_actions.safe_actions(spec.get("actions")) if self.source_type == "webpage" else None
+        self._actions.configure(steps)
+
+    def apply_actions(self, spec):
+        """Take edited page actions on a running camera: the new list runs at once, on the page as it is now."""
+        self.spec = spec
+        self._configure_actions(spec)
+        if self._cdp is not None:
+            self._actions.start()
+            self._crop.reload()
+        self.log(f"{self.name}: page actions updated ({page_actions.describe(self._actions.steps)}).")
+
+    def _run_actions(self):
+        """One small step of the page-action run (never more than one bounded DevTools round trip)."""
+        runner = self._actions
+        if not runner.active:
+            return
+        runner.advance(lambda method, params, timeout: self._cdp_call(method, params, timeout=timeout))
+        if not runner.active:
+            self._crop.reload()   # the layout is final now: a selector crop looks its element up again at once
 
     def _configure_crop(self, spec):
         """Opt-in per-camera crop / zoom (crop.py). Only webpage cameras have one; a bad saved entry means no crop."""
@@ -1004,6 +1037,8 @@ class CameraRuntime:
             method = message.get("method")
             if method == "Page.javascriptDialogOpening":
                 self._dismiss_dialog(message.get("params") or {})
+            elif method == "Page.loadEventFired":
+                self._actions.note_load()
             elif method == "Inspector.targetCrashed":
                 self._note_page_crash()
             elif method == "Inspector.detached":
@@ -1072,6 +1107,8 @@ class CameraRuntime:
             self._prepare_window()
         self._apply_viewport(*self._viewport, wait=True)
         self.watchdog.mark_started(time.monotonic())
+        self._actions.start()   # first load or a relaunch: the page actions run once the page has loaded
+        self._crop.reload()
 
     # ---- optional audio (see audio.py). Any failure here is logged and video carries on. ----
     def _start_audio(self, binary):
@@ -1369,6 +1406,7 @@ class CameraRuntime:
     def _shutdown_capture(self):
         self._stop_audio()
         self._stop_helper()
+        self._close_browser_gently()
         if self._cdp is not None:
             self._cdp.close()
             self._cdp = None
@@ -1409,11 +1447,26 @@ class CameraRuntime:
         memory = getattr(self, "_window_memory", None)
         if memory is not None:
             memory.flush()   # keep the window frame the user left it in for the relaunch
+        self._close_browser_gently()
         if self._cdp is not None:
             self._cdp.close()
             self._cdp = None
         _kill_group(self._chrome)
         self._chrome = None
+
+    def _close_browser_gently(self, wait=3.0):
+        """Ask Chrome to quit by itself (Browser.close) so it writes the profile's cookies and local storage to disk;
+        the signals in _kill_group only follow if it has not exited in a few seconds. A signed-in page stays signed in."""
+        process = self._chrome
+        if self._cdp is None or process is None or process.poll() is not None:
+            return
+        try:
+            self._cdp.send("Browser.close")
+        except Exception:  # noqa: BLE001 - a dead connection just means the signals do the work
+            return
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline and process.poll() is None:
+            time.sleep(0.1)
 
     def _recover_browser(self, why):
         """Relaunch only the browser (never ffmpeg or the servers). Attempts follow the back-off schedule
@@ -1478,6 +1531,7 @@ class CameraRuntime:
         else:
             raise BrowserGone("The page did not answer a reload.")
         self._apply_viewport(*self._viewport)
+        self._actions.start()   # a reload starts the page actions again (they run before the crop is looked up)
         self._crop.reload()   # a selector's box is looked up again once the page has loaded
 
     def _look_up_crop(self):
@@ -1576,8 +1630,10 @@ class CameraRuntime:
                 if self.frames == 1:
                     self.log(f"{self.name}: receiving the page.")
                 self._write_frame(self._overlay_frame(self.latest_jpeg))
-            if self._crop.active and not pending:   # between screenshots, so no reply can be swallowed
-                self._look_up_crop()
+            if not pending:   # between screenshots, so no reply can be swallowed
+                self._run_actions()
+                if self._crop.active and not self._actions.active:   # actions first: the crop sees the final layout
+                    self._look_up_crop()
             decision = self.watchdog.evaluate(time.monotonic()) if getattr(self, "state", "running") == "running" else None
             if decision:
                 self._auto_refresh(decision)
@@ -1743,7 +1799,7 @@ class CameraRuntime:
         )
 
     def _start_chrome(self, browser):
-        profile = os.path.join(_support_dir(), "profiles", self.spec["id"])
+        profile = profile_dir(self.spec["id"])
         os.makedirs(profile, mode=0o700, exist_ok=True)
         _cleanup_stale_profile_chrome(profile, self.log)
         slot = zlib.crc32(self.spec["id"].encode()) % 8  # stable between launches
@@ -1891,6 +1947,52 @@ def _kill_group(process):
 
 def _profiles_root():
     return os.path.join(_support_dir(), "profiles")
+
+
+# ---- saved logins: one Chrome profile per camera --------------------------------------------------------------
+# <support dir>/profiles/<camera id> holds the camera's cookies and local storage. It lives in the user's data folder
+# (macOS ~/Library/Application Support/Browser2ONVIF, Windows %APPDATA%, Docker the /data volume), never inside the
+# app bundle, so restarts, auto-refresh relaunches and app upgrades keep it; only deleting the camera removes it.
+# The "login window" opens this same profile in a normal, visible Chrome so the user can sign in once. Passwords are
+# typed into that window only: nothing here (or in cameras.json) ever sees or stores them.
+def profile_dir(camera_id):
+    return os.path.join(_profiles_root(), str(camera_id))
+
+
+def login_window_supported():
+    """(available, reason). Needs a visible browser: not in Docker / headless Linux."""
+    if platform_compat.linux_runtime():
+        return False, ("There is no screen in Docker / headless Linux, so a login window cannot open here. "
+                       "See 'Signing in on Docker' in the README.")
+    if not chrome_path():
+        return False, "Google Chrome was not found."
+    return True, ""
+
+
+def login_window_command(browser, profile, url):
+    """Chrome opened for a person: its own address bar and no DevTools port. The same cookie-store switches as the
+    camera's own Chrome (--password-store=basic, --use-mock-keychain), so what is saved here is readable there."""
+    return [browser, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--disable-sync",
+            "--password-store=basic", "--use-mock-keychain", "--new-window", url]
+
+
+def launch_login_window(spec, log=None):
+    """Start the visible login browser on the camera's profile. Returns the process. Raises RuntimeError."""
+    supported, reason = login_window_supported()
+    if not supported:
+        raise RuntimeError(reason)
+    url = validate_page_url(spec.get("url", ""))
+    profile = profile_dir(spec["id"])
+    os.makedirs(profile, mode=0o700, exist_ok=True)
+    _cleanup_stale_profile_chrome(profile, log)
+    process = subprocess.Popen(login_window_command(chrome_path(), profile, url), stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, start_new_session=True, **platform_compat.popen_kwargs())
+    deadline = time.monotonic() + 1.2
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("Chrome exited right after it opened (is this camera's profile in use by another window?).")
+        time.sleep(0.1)
+    return process
 
 
 def _profile_chrome_pids(profile_dir=None):

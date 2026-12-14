@@ -41,6 +41,7 @@ Whether it's a live weather radar, flight tracker, status dashboard, or a native
 - **Webpage, App Window & Display Capture:** Stream headless/visible Chrome webpages or any macOS app window or display via native `ScreenCaptureKit` (`b2o-screencap`) with automatic window re-matching and configurable FPS.
 - **Per-camera resolution, frame rate & fit:** each camera's Edit dialog has *Stream quality* settings: 720p, 1080p, 1440p, 4K, 21:9 ultrawide (2560×1080, 3440×1440) or any custom size (320–4096 × 240–2160, rounded to even numbers), 1–30 fps (screen sources 5–30), and **Fit** (keeps the picture's shape, black bars) or **Stretch**. Resolution, frame rate, fit and overlays can be changed on a running camera (it restarts on its own). A visible Chrome window can be dragged to any size: the stream stays at the configured size and the picture is fitted into it. Cameras saved before this keep 1280×720 (10 fps webpage / 15 fps screen).
 - **Auto-refresh (webpage cameras):** each webpage camera's Edit dialog has an *Auto-refresh* section for pages that occasionally stop updating. **Recover from crashes and hangs** (on by default) reloads the page when its renderer crashes ("Aw, Snap") or stops answering, and reopens the browser (in the window position you left it) if it closed; retries back off (now, 10 s, 30 s, 1 min, then every 5 minutes). **Reload when the picture freezes** (off; default 10 minutes) reloads when the page itself has not changed for that long: the clock overlay is ignored, only the page counts. **Reload on a timer** (off; default 60 minutes) reloads every N minutes. Reloads never restart the RTSP / ONVIF servers: the stream keeps serving the last picture. The camera card shows how often and why it auto-refreshed, and every refresh is written to the log. Works the same on macOS, Windows and Docker (headless Chromium); Mac window and display cameras have no page to reload.
+- **Saved sign-in and page actions (webpage cameras):** each camera keeps its own persistent Chrome profile, with an **Open login window** button to sign in once (no passwords are stored by the app), and an opt-in ordered **After page load** list (click, scroll, wait, press key, hide, custom CSS) that runs after every load and refresh. See [Page actions and saved sign-in](#page-actions-and-saved-sign-in-webpage-cameras-optional).
 - **Crop & zoom (webpage cameras, opt-in):** show just part of a page (the AirNav map, the Scanner player) scaled to the stream size: a rectangle you drag on a live preview, or a CSS selector that is looked up again after every load / refresh and falls back to the last region, plus a 1-4x page zoom and a new **Fill** fit. Chrome renders only the region, so it works the same on macOS, Windows and Docker. See [Crop & zoom](#crop--zoom-webpage-cameras-optional).
 - **Hardware-Accelerated H.264:** Automatically uses Apple `h264_videotoolbox` for low CPU usage (every Apple Silicon Mac has it; the macOS ffmpeg is a minimal LGPL build without a software H.264 encoder). Windows uses NVENC / QuickSync / AMF and falls back to OpenH264 (`libx264` only in GPL development builds).
 - **Automatic ONVIF & WS-Discovery:** Broadcasts each virtual camera over UDP 3702 (with per-IP rate limiting) so UniFi Protect and other NVRs discover it automatically.
@@ -213,6 +214,37 @@ How it works: Chrome itself renders only the cropped region (a DevTools screensh
 
 Saving a camera is the only thing that writes the settings (`crop` in the camera's `cameras.json` entry, only when the switch is on). Editing the crop or zoom of a running camera applies without restarting it when the stream already scales (visible-window cameras, or one that already had a crop); otherwise the camera restarts on its own, as for a resolution change.
 
+## Page actions and saved sign-in (webpage cameras, optional)
+
+### Staying signed in
+
+Every webpage camera has its own Chrome profile (cookies, local storage) in the app's data folder, in `profiles/<camera id>` (macOS: `~/Library/Application Support/Browser2ONVIF`, Windows: the app's data folder, Docker: the `/data` volume). Nothing about it is stored in `cameras.json`, and **no site passwords are ever stored by Browser2ONVIF**. The profile is kept across restarts, auto-refresh relaunches and app updates, and is deleted only when you delete the camera. Chrome is also asked to quit cleanly (not killed) so its cookies reach the disk, and it is started with a fixed cookie-store key (`--password-store=basic --use-mock-keychain`), so a new build or a re-signed app can still read the cookies and macOS never shows a Keychain prompt.
+
+To sign in once, open the camera and press **Open login window**. The camera stops, a normal Chrome window opens on the camera's profile at its URL, you sign in, then close the window (or press **Close login window**). A camera that was running starts again by itself. The camera is stopped meanwhile because Chrome allows only one process per profile. Caveat: a site that sets a *session* cookie (no expiry date) may sign you out when Chrome closes; that is the site's choice. Choose "keep me signed in" if the site offers it.
+
+### Signing in on Docker
+
+A container has no screen, so **Open login window is not available there**. There is no built-in remote desktop (noVNC) in the image. A workaround that needs no extra software: run the container with `network_mode: host` (or publish nothing and use `docker exec`), forward the camera's DevTools port from the Docker host to your computer (`ssh -L 9300:127.0.0.1:9300 <docker-host>`; the first camera uses 9300, the next 9301, and so on; the port is bound to 127.0.0.1 inside the container's network), open `chrome://inspect` in Chrome, add `localhost:9300` under *Configure*, press **inspect** on the page and sign in through the DevTools screencast. This is untested here and clumsy; the cookies land in the camera's profile in `/data` as usual. Otherwise: use a site with an API token / basic-auth URL, or sign in with the macOS / Windows app.
+
+### Page actions: "After page load"
+
+Open a webpage camera and add steps under **After page load**. They run in order after the page loads and after every auto-refresh (and again if the page reloads itself), for things like closing a cookie banner, scrolling to a panel or hiding an advert. Off by default; a camera with an empty list behaves exactly as before.
+
+| Step | What it does |
+| --- | --- |
+| **Click** | Waits up to its timeout (default 5 s, 0.5 to 20 s) for a CSS selector to be visible, then clicks its centre with a real mouse event |
+| **Scroll** | Scrolls a CSS selector into the middle of the view, or to `x` / `y` pixels |
+| **Wait** | Pauses 0.1 to 30 s (the video keeps streaming) |
+| **Press key** | Sends one key: `Enter Escape Tab Space Backspace`, the arrow / `Home End PageUp PageDown` keys, or a single letter or digit |
+| **Hide element** | Sets `display:none` on everything matching a CSS selector |
+| **Custom CSS** | Injects a style sheet (up to 4000 characters) |
+
+Limits and safety: up to 20 steps; no JavaScript of your own (only the click / scroll / hide helpers above run in the page, built from the validated fields); each step has a timeout, a step that cannot be done (selector not found, no answer from Chrome) is logged and skipped and the next one runs; the whole run is capped at 90 seconds; steps run a little at a time between frames, so capture never waits for them. Hidden elements and injected CSS belong to the page, so a refresh starts clean and the steps run again.
+
+Order with the crop: the steps run first and the crop selector is looked up again afterwards, so a selector crop sees the final layout (for example after a banner is gone). Frozen-picture auto-refresh reloads the page and the steps run again.
+
+Saving a camera is the only thing that writes the settings (`actions` in its `cameras.json` entry, only when there is at least one step). Editing the steps of a running camera applies without a restart. Diagnostics bundles list only the step types, never selectors or CSS.
+
 ## Offline alerts
 
 Browser2ONVIF can tell you when a camera needs attention. **Settings > Alerts** is off by default. Turn it on, paste a webhook address (a Home Assistant webhook works directly), press **Save**, then **Send test alert** to check the connection. Nothing is written to your settings file until you press Save.
@@ -324,6 +356,7 @@ Browser2ONVIF includes a built-in, dependency-free update checker (`updater.py`)
 | `camera.py` & `cdp.py` | Chrome CDP & `b2o-screencap` capture runtimes and `ffmpeg` VideoToolbox pipeline |
 | `onvif_server.py`, `rtsp_server.py`, `discovery.py` | Hardened ONVIF SOAP service, RTSP streaming server, and rate-limited WS-Discovery responder |
 | `netutil.py` | Dedicated LAN IP alias management |
+| `page_actions.py` | Opt-in per-camera "After page load" steps (validation, a tick-based runner with timeouts, the click / scroll / hide / CSS / key DevTools scripts) |
 | `crop.py` | Opt-in per-camera crop / zoom for webpage cameras (fractions, selector look-up with fallback, DevTools clip / viewport parameters) |
 | `alerts.py` | Opt-in offline alerts (webhook POST on offline / back online / address lost / refresh storm, debounced, background sender) |
 | `alias_watchdog.py` | Dedicated address watchdog (detects a vanished camera IP, goes offline, re-adds once per 10 minutes, recovers) |
