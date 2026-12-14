@@ -16,7 +16,7 @@ import socket
 import subprocess
 import time
 import zipfile
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote
 
 import app_core
 import camera
@@ -216,8 +216,11 @@ def github_issue_url(info):
 
 def _terms(ctl):
     """Literal private strings (camera names, URLs, window titles, host names, NVR logins) -> placeholder."""
+    return _config_terms(getattr(ctl, "config", {}) or {})
+
+
+def _config_terms(config):
     terms = {}
-    config = getattr(ctl, "config", {}) or {}
     for index, spec in enumerate(config.get("cameras", []), start=1):
         for key in ("name", "url", "window_title", "app_name", "display_name", "bundle_id"):
             value = spec.get(key)
@@ -349,93 +352,20 @@ def _tail_lines(ctl, limit=None):
 
 
 # ---------------------------------------------------------------- redacted config (config.json in the zip)
+# The same promise as logs.txt: camera names become cam_N, every IP address becomes [REDACTED_IP], every web / RTSP URL
+# (page hosts and paths included) becomes [REDACTED_URL], host names, user names, e-mails and secrets are masked.
+# What stays: ports, ids, resolution / fps and every on / off switch (including the *_saved flags).
 REDACTED = "[REDACTED]"
 _SECRET_KEY = re.compile(r"(?i)(password|passwd|pwd|passphrase|secret|token|api[_-]?key|apikey|(?:^|[_-])key$|^key[_-]|auth"
-                         r"|cookie|session|credential|signature|private|cert|pem|p12)")
+                         r"|cookie|session|credential|signature|private|cert|pem|p12|webhook|(?:^|[_-])pass$)")
 _USER_KEY = re.compile(r"(?i)(?:^|[_-])(user|username|login|email|e_mail|account|owner)(?:$|[_-])")
 _HOST_KEY = re.compile(r"(?i)(?:^|[_-])(host|hostname|server|console)$")
 _MASKED_KEYS = {"window_title": "[REDACTED_WINDOW_TITLE]"}
 
 
-def _ip_literal(text):
-    try:
-        return ipaddress.ip_address(str(text).strip("[]"))
-    except ValueError:
-        return None
-
-
-def _v4_net(a, b, bits):
-    return ipaddress.IPv4Network(((a << 24) | (b << 16), bits))
-
-
-# RFC 1918, loopback, link-local, CGNAT (Tailscale), "unspecified"; built from numbers so no IP literal ships in the source.
-_LAN_NETS = (_v4_net(10, 0, 8), _v4_net(172, 16, 12), _v4_net(192, 168, 16), _v4_net(127, 0, 8), _v4_net(169, 254, 16),
-             _v4_net(100, 64, 10), _v4_net(0, 0, 32),
-             ipaddress.ip_network("::1/128"), ipaddress.ip_network("fc00::/7"), ipaddress.ip_network("fe80::/10"))
-
-
-def _is_lan(address):
-    """RFC 1918 / loopback / link-local / CGNAT (Tailscale) / ULA only. Documentation and public ranges are masked."""
-    return bool(address) and any(address.version == net.version and address in net for net in _LAN_NETS)
-
-
-def _redact_host(value):
-    """Keep a LAN / loopback IP (optionally with :port); mask public IPs and every host name."""
-    text = str(value).strip()
-    if text in ("", REDACTED, "[REDACTED_HOST]"):
-        return text
-    host, port = text, ""
-    if text.count(":") == 1:
-        host, port = text.split(":")
-        port = ":" + port if port.isdigit() else ""
-    address = _ip_literal(host)
-    return text if _is_lan(address) and (port or host == text) else "[REDACTED_HOST]"
-
-
-def _redact_url(value):
-    try:
-        parts = urlsplit(value)
-        port = parts.port
-    except ValueError:
-        return "[REDACTED_URL]"
-    if not parts.scheme or not parts.netloc:
-        return "[REDACTED_URL]"
-    host = parts.hostname or ""
-    address = _ip_literal(host)
-    if address is not None and not _is_lan(address):
-        host = "[REDACTED_HOST]"
-    elif address is not None and address.version == 6:
-        host = f"[{host}]"
-    netloc = host + (f":{port}" if port else "")
-    query = REDACTED if (parts.query or "?" in value) else ""
-    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
-
-
-_URL_IN_TEXT = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+")
-
-
-def _public_ip_repl(match):
-    address = _ip_literal(match.group(0))
-    return match.group(0) if _is_lan(address) else "[REDACTED_IP]"
-
-
-def _redact_text(text):
-    text = _URL_IN_TEXT.sub(lambda m: _redact_url(m.group(0)), text)
-    text = _HEADER.sub(lambda m: f"{m.group(1)}: {REDACTED}", text)
-    text = _ASSIGNED.sub(lambda m: f"{m.group(1)}: {REDACTED}", text)
-    for pattern, replacement in _USER_DIRS:
-        text = pattern.sub(replacement, text)
-    text = _EMAIL.sub("[REDACTED_EMAIL]", text)
-    text = _MAC.sub("[REDACTED_MAC]", text)
-    text = _IPV4.sub(_public_ip_repl, text)
-    text = _IPV6.sub(lambda m: m.group(0) if _ip_literal(m.group(0)) is None or _is_lan(_ip_literal(m.group(0)))
-                     else "[REDACTED_IP]", text)
-    return text
-
-
-def _redact(value, key=""):
+def _redact(value, key, terms):
     if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
-        return value   # flags such as unifi_password_saved: true, ports, sizes
+        return value   # switches such as unifi_password_saved: true, ports, sizes
     name = str(key)
     if name in _MASKED_KEYS:
         return _MASKED_KEYS[name]
@@ -443,37 +373,33 @@ def _redact(value, key=""):
         return REDACTED
     if name and _USER_KEY.search(name):
         return value if value == "" else REDACTED
+    if name and _HOST_KEY.search(name) and isinstance(value, str) and value:
+        return "[REDACTED_HOST]"
     if name == "overlays" and isinstance(value, list):
         return overlays.summary(value)   # counts and types only: overlay text and image names can be personal
     if isinstance(value, dict):
-        return {str(k): _redact(v, k) for k, v in value.items()}
+        return {str(k): _redact(v, k, terms) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_redact(item, key if not isinstance(item, (dict, list, tuple)) else "") for item in value]
+        return [_redact(item, key if not isinstance(item, (dict, list, tuple)) else "", terms) for item in value]
     if isinstance(value, str):
-        if name and _HOST_KEY.search(name):
-            return _redact_host(value)
-        return _redact_text(value)
+        return scrub_text(value, terms)
     return REDACTED   # anything unexpected (bytes, objects) is never written out
 
 
 def redact_config(config):
-    """A redacted deep copy of cameras.json for the diagnostics bundle. The input is never changed.
+    """A redacted deep copy of cameras.json for the diagnostics bundle (the input is never changed).
 
-    Masked: passwords, tokens, API keys, secrets, cookies and other credential-like keys (at any depth), user names and
-    e-mail addresses, window titles, overlay text, credentials and query strings in URLs, public IPs, host names that
-    are not LAN IPs, home-folder user names and MAC addresses. Kept: camera names and ids, ports, LAN IPs (assigned_ip),
-    resolution / fps and every feature switch, including the *_saved flags that say a secret exists."""
-    return _redact(copy.deepcopy(config if isinstance(config, dict) else {}))
-
-
-def labeled_config(config):
-    """redact_config() plus each camera's cam_N label (the name the scrubbed logs and system.json use)."""
-    data = redact_config(config)
+    Camera names become cam_1, cam_2, ... (the labels system.json and logs.txt use); IP addresses, URLs, host names,
+    window titles, user names, e-mails, MAC addresses, passwords, tokens, API keys, webhook addresses and overlay text
+    are masked at any depth, exactly as logs.txt is scrubbed. Ports, ids, resolution / fps and switches are kept."""
+    config = copy.deepcopy(config if isinstance(config, dict) else {})
+    terms = _config_terms(config)
+    data = _redact(config, "", terms)
     cameras = data.get("cameras")
     if isinstance(cameras, list):
         for index, item in enumerate(cameras, start=1):
-            if isinstance(item, dict):
-                item["diagnostics_label"] = f"cam_{index}"
+            if isinstance(item, dict) and "name" in item:
+                item["name"] = f"cam_{index}"
     return data
 
 
@@ -495,10 +421,10 @@ What is inside
                FFmpeg version, detected video encoders, the UniFi Protect status summary and an anonymous summary of
                your cameras (cam_1, cam_2, ...: source type, resolution, FPS, encoder, state, offline /
                address lost, auto-refresh count, audio, Protect badge)
-  config.json  a redacted copy of your camera settings (cameras.json). Passwords, tokens, API keys, user names,
-               e-mail addresses, window titles, credentials and query strings inside URLs, public IP addresses and
-               non-IP host names are masked. Camera names, ports, LAN IP addresses and feature switches are KEPT so the
-               problem can be matched to a camera; each camera also carries its cam_N label from the logs.
+  config.json  a redacted copy of your camera settings (cameras.json), scrubbed the same way as the logs: camera
+               names become cam_1, cam_2, ...; IP addresses, web / RTSP URLs, host names, window titles, user names,
+               e-mail addresses, passwords, tokens, API keys and webhook addresses are masked. Ports, ids, resolution,
+               frame rate and on / off switches are kept so the problem can be matched to a camera.
   logs.txt     the newest ~{log_mb} MB of the app log
 
 What was scrubbed in system.json and logs.txt
@@ -530,7 +456,7 @@ def build_diagnostics_zip(ctl):
     now = datetime.datetime.now()
     logs = "\n".join(scrub_text(line, terms) for line in _tail_lines(ctl)) + "\n"
     report = json.dumps(system_report(ctl, terms), indent=2, sort_keys=True)
-    config = json.dumps(labeled_config(getattr(ctl, "config", {}) or {}), indent=2, sort_keys=True)
+    config = json.dumps(redact_config(getattr(ctl, "config", {}) or {}), indent=2, sort_keys=True)
     readme = README.format(when=now.astimezone().isoformat(timespec="seconds"), log_mb=LOG_TAIL_BYTES // (1024 * 1024)).replace("\n", "\r\n" if platform_compat.is_windows() else "\n")
     buffer = io.BytesIO()
     stamp = (now.year, now.month, now.day, now.hour, now.minute, now.second)

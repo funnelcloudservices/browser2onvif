@@ -290,7 +290,7 @@ class DiagnosticsHttpTests(unittest.TestCase):
         self.assertEqual(sorted(archive.namelist()), ["README.txt", "config.json", "logs.txt", "system.json"])
         joined = "".join(archive.read(n).decode() for n in archive.namelist() if n != "config.json")
         config = json.loads(archive.read("config.json"))
-        self.assertEqual(config["cameras"][0]["name"], "Front Porch Cam")
+        self.assertEqual(config["cameras"][0]["name"], "cam_1")
         self.assertNotIn("hunter2", json.dumps(config))
         for secret in SECRETS + ["Front Porch", "cams.example.org"]:
             self.assertNotIn(secret, joined)
@@ -376,25 +376,26 @@ class UiAndPackagingTests(unittest.TestCase):
 
 
 class RedactConfigTests(unittest.TestCase):
-    """config.json in the bundle: secrets gone at any depth, camera names / ports / LAN IPs / switches kept."""
+    """config.json in the bundle: scrubbed like logs.txt (names -> cam_N, IPs / URLs / hosts masked), ports and switches kept."""
 
     CONFIG = {
         "cameras": [
             {"id": "11111111-aaaa", "name": "Front Porch Cam", "dedicated_ip": True, "assigned_ip": "10.0.0.200",
              "url": "https://admin:hunter2@cams.example.org:8443/live/view?token=abc123&x=1#frag", "headless": True,
-             "fps": 15, "width": 1920, "audio": True, "audio_gain_db": -3.5,
+             "fps": 15, "width": 1920, "audio": True, "audio_gain_db": -3.5, "onvif_port": 8100,
              "auto_refresh": {"crash": True, "frozen_minutes": 10},
              "overlays": [{"type": "text", "text": "Neelee's office"}]},
             {"id": "22222222-bbbb", "name": "Garage Window", "source_type": "window", "window_title": "Quarterly Budget - asmith",
-             "app_name": "Numbers", "notes": "mail me at user@example.com from /Users/asmith/x via 8.8.8.8 or 10.0.0.67"},
+             "app_name": "Numbers", "notes": "mail me at user@example.com from /Users/asmith/x via 8.8.8.8 or 10.0.0.67; Garage Window is dark"},
         ],
         "unifi_host": "10.0.0.205", "unifi_username": "protect-admin", "unifi_password": "supersecret",
         "unifi_api_key": "k-123456", "unifi_api_key_saved": True, "unifi_password_saved": True,
         "blueiris_host": "nvr.example.org:81", "blueiris_user": "bi-user", "onvif_username": "camadmin",
         "onvif_require_auth": False, "onvif_password_saved": False, "update_feed_url": "https://u:p@feeds.example.org/u.json?sig=zzz",
         "open_at_login": True, "start_on_open": True, "ui_token": "tok-999",
+        "alerts": {"enabled": True, "webhook_url": "http://10.0.0.12:8123/api/webhook/abc-secret-id", "storm_count": 3},
         "nested": {"deeper": [{"Authorization": "Bearer xyz"}, {"session_cookie": "c=1"}, {"private_key": "-----BEGIN"}],
-                   "key": "raw-key", "client_secret": "s3", "PassWord": "upper", "ssh_pass": "kept-text"},
+                   "key": "raw-key", "client_secret": "s3", "PassWord": "upper", "ssh_pass": "p4ss"},
         "public_host": "203.0.113.77", "mac": "AA:BB:CC:DD:EE:FF", "extra": {"username": ""},
     }
 
@@ -405,11 +406,40 @@ class RedactConfigTests(unittest.TestCase):
 
     def test_secrets_removed_at_any_depth(self):
         for secret in ("hunter2", "abc123", "supersecret", "k-123456", "tok-999", "Bearer xyz", "c=1", "BEGIN", "raw-key",
-                       "s3\"", "upper", "zzz", "u:p@"):
+                       "s3\"", "upper", "zzz", "u:p@", "p4ss", "abc-secret-id"):
             self.assertNotIn(secret, self.text, secret)
         self.assertEqual(self.out["unifi_password"], "[REDACTED]")
         self.assertEqual(self.out["nested"]["deeper"][0]["Authorization"], "[REDACTED]")
         self.assertEqual(self.out["nested"]["PassWord"], "[REDACTED]")
+        self.assertEqual(self.out["alerts"]["webhook_url"], "[REDACTED]")
+        self.assertIs(self.out["alerts"]["enabled"], True)
+        self.assertEqual(self.out["alerts"]["storm_count"], 3)
+
+    def test_camera_names_become_cam_labels_everywhere(self):
+        self.assertEqual([c["name"] for c in self.out["cameras"]], ["cam_1", "cam_2"])
+        for name in ("Front Porch", "Garage Window"):
+            self.assertNotIn(name, self.text)
+        self.assertIn("cam_2 is dark", self.out["cameras"][1]["notes"])   # the same label the logs use
+
+    def test_no_ip_address_survives_not_even_lan_ones(self):
+        self.assertEqual(self.out["cameras"][0]["assigned_ip"], "[REDACTED_IP]")
+        self.assertEqual(self.out["unifi_host"], "[REDACTED_HOST]")
+        self.assertEqual(self.out["public_host"], "[REDACTED_HOST]")
+        self.assertEqual(self.out["blueiris_host"], "[REDACTED_HOST]")
+        self.assertIsNone(re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", self.text))
+        notes = self.out["cameras"][1]["notes"]
+        self.assertEqual(notes.count("[REDACTED_IP]"), 2)
+        self.assertEqual(self.out["mac"], "[REDACTED_MAC]")
+
+    def test_page_hosts_and_paths_match_the_log_scrubber(self):
+        self.assertEqual(self.out["cameras"][0]["url"], "[REDACTED_URL]")
+        self.assertEqual(self.out["update_feed_url"], "[REDACTED_URL]")
+        for leak in ("cams.example.org", "live/view", "8443", "feeds.example.org", "u.json"):
+            self.assertNotIn(leak, self.text)
+        free = diagnostics.redact_config({"note": "see https://x.org/a?b=c now"})["note"]
+        self.assertEqual(free, diagnostics.scrub_text("see https://x.org/a?b=c now"))
+        project = "https://github.com/funnelcloudservices/browser2onvif/releases"
+        self.assertEqual(diagnostics.redact_config({"feed": project})["feed"], project)   # project links stay, as in the logs
 
     def test_user_names_emails_titles_and_home_dirs_masked(self):
         for secret in ("protect-admin", "bi-user", "camadmin", "user@example.com", "asmith", "Quarterly Budget", "Neelee"):
@@ -418,41 +448,19 @@ class RedactConfigTests(unittest.TestCase):
         self.assertIn("/Users/[REDACTED]/x", self.out["cameras"][1]["notes"])
         self.assertEqual(self.out["extra"]["username"], "")
 
-    def test_urls_lose_credentials_query_and_fragment_but_keep_host_port_path(self):
-        self.assertEqual(self.out["cameras"][0]["url"], "https://cams.example.org:8443/live/view?[REDACTED]")
-        self.assertEqual(self.out["update_feed_url"], "https://feeds.example.org/u.json?[REDACTED]")
-        self.assertEqual(diagnostics.redact_config({"u": "rtsp://user:pw@8.8.8.8:554/live"})["u"], "rtsp://[REDACTED_HOST]:554/live")
-        self.assertEqual(diagnostics.redact_config({"u": "http://10.0.0.200:8100/onvif"})["u"], "http://10.0.0.200:8100/onvif")
-        self.assertEqual(diagnostics.redact_config({"u": "http://[::1"})["u"], "[REDACTED_URL]")
-        self.assertEqual(diagnostics.redact_config({"u": "see https://x.org/a?b=c now"})["u"], "see https://x.org/a?[REDACTED] now")
-
-    def test_hosts_keep_lan_ips_only(self):
-        self.assertEqual(self.out["unifi_host"], "10.0.0.205")
-        self.assertEqual(self.out["blueiris_host"], "[REDACTED_HOST]")
-        self.assertEqual(self.out["public_host"], "[REDACTED_HOST]")
-        self.assertEqual(diagnostics.redact_config({"unifi_host": "192.168.1.2:443"})["unifi_host"], "192.168.1.2:443")
-        self.assertEqual(diagnostics.redact_config({"unifi_host": "unvr.local"})["unifi_host"], "[REDACTED_HOST]")
-
-    def test_free_text_masks_public_ips_and_macs_but_keeps_lan_ips(self):
-        notes = self.out["cameras"][1]["notes"]
-        self.assertIn("[REDACTED_IP]", notes)
-        self.assertIn("10.0.0.67", notes)
-        self.assertNotIn("8.8.8.8", notes)
-        self.assertEqual(self.out["mac"], "[REDACTED_MAC]")
-
-    def test_names_ports_lan_ips_and_switches_kept(self):
+    def test_ids_ports_numbers_and_switches_kept(self):
         cam = self.out["cameras"][0]
-        self.assertEqual((cam["name"], cam["id"], cam["assigned_ip"], cam["fps"], cam["width"], cam["audio_gain_db"]),
-                         ("Front Porch Cam", "11111111-aaaa", "10.0.0.200", 15, 1920, -3.5))
+        self.assertEqual((cam["id"], cam["fps"], cam["width"], cam["onvif_port"], cam["audio_gain_db"]),
+                         ("11111111-aaaa", 15, 1920, 8100, -3.5))
         self.assertEqual(cam["auto_refresh"], {"crash": True, "frozen_minutes": 10})
         self.assertIs(cam["dedicated_ip"], True)
-        self.assertEqual(self.out["cameras"][1]["app_name"], "Numbers")
+        self.assertEqual(self.out["cameras"][1]["app_name"], "[REDACTED_APP_NAME]")   # same as the logs
         for flag in ("unifi_api_key_saved", "unifi_password_saved", "open_at_login", "start_on_open"):
             self.assertIs(self.out[flag], True, flag)
         self.assertIs(self.out["onvif_require_auth"], False)
 
     def test_overlays_reduced_to_summary(self):
-        self.assertNotIn("text\": \"Neelee", self.text)
+        self.assertNotIn("Neelee", self.text)
         self.assertEqual(self.out["cameras"][0]["overlays"], diagnostics.overlays.summary(self.CONFIG["cameras"][0]["overlays"]))
 
     def test_input_untouched_idempotent_and_json(self):
@@ -462,10 +470,9 @@ class RedactConfigTests(unittest.TestCase):
         self.assertEqual(diagnostics.redact_config(None), {})
         self.assertEqual(diagnostics.redact_config({"blob": b"raw"})["blob"], "[REDACTED]")
 
-    def test_labeled_config_adds_cam_labels(self):
-        labeled = diagnostics.labeled_config(self.CONFIG)
-        self.assertEqual([c["diagnostics_label"] for c in labeled["cameras"]], ["cam_1", "cam_2"])
-        self.assertNotIn("diagnostics_label", self.CONFIG["cameras"][0])
+    def test_short_camera_names_do_not_mangle_other_values(self):
+        out = diagnostics.redact_config({"cameras": [{"id": "x", "name": "A", "fps": 15, "title": "Alpha"}]})
+        self.assertEqual((out["cameras"][0]["name"], out["cameras"][0]["title"]), ("cam_1", "Alpha"))
 
 
 class BundleContentTests(unittest.TestCase):
@@ -508,10 +515,11 @@ class BundleContentTests(unittest.TestCase):
 
     def test_config_json_redacted_and_labeled(self):
         config = json.loads(self.bundle()["config.json"])
-        self.assertEqual(config["cameras"][0]["name"], "Front Porch Cam")
-        self.assertEqual(config["cameras"][0]["diagnostics_label"], "cam_1")
+        self.assertEqual(config["cameras"][0]["name"], "cam_1")
+        self.assertNotIn("Front Porch", json.dumps(config))
         self.assertEqual(config["unifi_username"], "[REDACTED]")
-        self.assertEqual(config["cameras"][0]["url"], "https://cams.example.org/live?[REDACTED]")
+        self.assertEqual(config["cameras"][0]["url"], "[REDACTED_URL]")
+        self.assertEqual(config["unifi_host"], "[REDACTED_HOST]")
         self.assertEqual(config["cameras"][1]["window_title"], "[REDACTED_WINDOW_TITLE]")
         for secret in ("hunter2", "abc123", "protect-admin", "asmith"):
             self.assertNotIn(secret, json.dumps(config))
