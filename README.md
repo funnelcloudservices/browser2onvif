@@ -3,20 +3,20 @@
 Turn any live webpage, macOS app window, or Mac display into a virtual **ONVIF / RTSP camera** on macOS — discoverable automatically by **UniFi Protect** and other ONVIF-compatible NVRs.
 
 > [!WARNING]
-> **Alpha Build.** Browser2ONVIF 2.0 is an early, lightly tested alpha, especially the **Windows** and **Docker** builds.
+> **Beta Build.** Browser2ONVIF 2.0 is in beta. The **macOS** build has been tested; the **Windows** and **Docker** builds are included but not yet tested beyond basic checks.
 > Expect rough edges, and please report bugs on GitHub:
 > [github.com/funnelcloudservices/browser2onvif/issues](https://github.com/funnelcloudservices/browser2onvif/issues).
-> Alpha builds expire 30 days after they are built; check for updates to get a newer one.
+> Beta builds expire 60 days after they are built; check for updates to get a newer one.
 
 Whether it's a live weather radar, flight tracker, status dashboard, or a native macOS app window, Browser2ONVIF captures webpages via Chrome DevTools Protocol (CDP) or Mac windows/displays via native **ScreenCaptureKit**, encodes to H.264 RTSP using Apple's hardware **`h264_videotoolbox`** encoder (on Windows: NVENC / QuickSync / AMF, with an OpenH264 software fallback), advertises over WS-Discovery (UDP 3702) and ONVIF, and exposes each camera on its own optional dedicated LAN IP so UniFi Protect adopts it like a real hardware camera.
 
 <p align="center">
   <a href="https://github.com/funnelcloudservices/browser2onvif/releases/latest">
-    <img src="https://img.shields.io/badge/Download_for_macOS-.dmg_(Alpha)-0ea5a4?style=for-the-badge&logo=apple&logoColor=white&labelColor=0f172a" alt="Download for macOS (.dmg Alpha)" height="44" />
+    <img src="https://img.shields.io/badge/Download_for_macOS-.dmg_(Beta)-0ea5a4?style=for-the-badge&logo=apple&logoColor=white&labelColor=0f172a" alt="Download for macOS (.dmg Beta)" height="44" />
   </a>
   &nbsp;&nbsp;
   <a href="https://github.com/funnelcloudservices/browser2onvif/releases/latest">
-    <img src="https://img.shields.io/badge/Download_for_Windows-.exe_(Alpha)-0ea5a4?style=for-the-badge&logo=windows&logoColor=white&labelColor=0f172a" alt="Download for Windows (.exe Alpha)" height="44" />
+    <img src="https://img.shields.io/badge/Download_for_Windows-.exe_(Beta)-0ea5a4?style=for-the-badge&logo=windows&logoColor=white&labelColor=0f172a" alt="Download for Windows (.exe Beta)" height="44" />
   </a>
 </p>
 <p align="center">
@@ -155,7 +155,7 @@ their `cameras.json` entry is unchanged. **Audio gain** (-20 to +20 dB) boosts o
 
 ### First launch on macOS Sequoia and later
 
-The Early Alpha `.dmg` is not notarized by Apple yet, and macOS Sequoia (15) and later no longer offer right-click → Open to bypass Gatekeeper. After dragging Browser2ONVIF to Applications:
+The beta `.dmg` is not notarized by Apple yet, and macOS Sequoia (15) and later no longer offer right-click → Open to bypass Gatekeeper. After dragging Browser2ONVIF to Applications:
 
 1. Open Browser2ONVIF once. When macOS says it can't verify the app, click **Done** (not **Move to Trash**).
 2. Go to **System Settings → Privacy & Security**, scroll down to the Security section and click **Open Anyway** next to Browser2ONVIF, then confirm with your password or Touch ID.
@@ -396,7 +396,7 @@ Signed builds are planned for every platform. There's no release date yet, and t
 Proprietary — All Rights Reserved. See [LICENSE](LICENSE).
 
 
-## Windows 10/11 (Alpha)
+## Windows 10/11 (Beta, not yet tested beyond basic checks)
 
 The same Python engine and web UI run on Windows through a small adapter layer (`platform_compat.py` + `platform_win.py`). macOS behaviour is unchanged.
 
@@ -418,11 +418,11 @@ Build on Windows (Python 3.10+; PyInstaller, Pillow, a pinned and SHA-256-verifi
 powershell -ExecutionPolicy Bypass -File windows\build_win.ps1 -Channel beta
 ```
 
-The installer offers a desktop shortcut, Open at sign-in, Windows Firewall rules (UDP 3702 discovery, TCP 8100-8199 ONVIF, TCP 8600-8699 RTSP) and an optional "always run as administrator" switch for dedicated camera IPs. The ONVIF login is still `admin` / `admin` unless you change it in Settings. If SmartScreen shows "Windows protected your PC", click **More info → Run anyway**; Authenticode code signing is on the [roadmap](#roadmap-code-signing) to reduce these warnings.
+The installer offers a desktop shortcut, Open at sign-in, Windows Firewall rules (UDP 3702 discovery, TCP 8100-8199 ONVIF, TCP 8600-8699 RTSP) for every network profile, including Public, which Windows picks for new networks and an optional "always run as administrator" switch for dedicated camera IPs. The ONVIF login is still `admin` / `admin` unless you change it in Settings. If SmartScreen shows "Windows protected your PC", click **More info → Run anyway**; Authenticode code signing is on the [roadmap](#roadmap-code-signing) to reduce these warnings.
 
 GitHub Actions (`.github/workflows/build-release.yml`) runs every test suite, then builds the macOS `.dmg` and the Windows `Setup.exe` (with `.sha256` files) from the same commit. Pushing a `v*` tag also creates a draft GitHub Release with both installers.
 
-## Docker (Alpha)
+## Docker (Beta, not yet tested beyond basic checks)
 
 Browser2ONVIF also runs as a headless container for Unraid, Proxmox, Synology and other Linux hosts
 (`linux/amd64` and `linux/arm64`). Docker mode captures **webpages only** (headless Chromium); App Window and Display
@@ -446,7 +446,7 @@ docker compose exec browser2onvif cat /data/ui-token   # then open http://<docke
 
 1. Copy [`unraid/browser2onvif.xml`](unraid/browser2onvif.xml) to `/boot/config/plugins/dockerMan/templates-user/my-Browser2ONVIF.xml` on the Unraid flash drive
    (`curl -fsSL https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/unraid/browser2onvif.xml -o /boot/config/plugins/dockerMan/templates-user/my-Browser2ONVIF.xml`).
-   Or skip the template and fill in `ghcr.io/funnelcloudservices/browser2onvif:alpha` directly in **Add Container**.
+   Or skip the template and fill in `ghcr.io/funnelcloudservices/browser2onvif:beta` directly in **Add Container**.
 2. **Docker** -> **Add Container** -> choose the **Browser2ONVIF** template. For **UniFi Protect** set Network Type to **Custom: br0** with a fixed IP (one container per camera); for Frigate / Blue Iris keep Bridge and set *Advertise IP* to the Unraid server's IP.
 3. **Apply**, open the WebUI, and enter the token from `/mnt/user/appdata/browser2onvif/ui-token`.
 

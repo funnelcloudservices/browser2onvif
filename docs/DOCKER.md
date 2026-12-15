@@ -1,6 +1,7 @@
-# Browser2ONVIF in Docker (Alpha)
+# Browser2ONVIF in Docker (Beta)
 
-> **Alpha build.** The Docker image is new and lightly tested. Expect rough edges, and please report bugs at
+> **Beta build.** The Docker image is included in the beta but not yet tested beyond basic checks (the 2.0 beta has
+> only been fully tested on macOS). Beta builds expire 60 days after they are built. Expect rough edges, and please report bugs at
 > [github.com/funnelcloudservices/browser2onvif/issues](https://github.com/funnelcloudservices/browser2onvif/issues)
 > (include the output of `docker logs browser2onvif`; the access token is never written to it).
 
@@ -16,8 +17,8 @@ H.264, and every camera gets its own ONVIF (8100+) and RTSP (8600+) port. The we
 | Web UI | 127.0.0.1 only | LAN, protected by an access token (+ optional password) |
 | Updates | In-app download | `docker compose pull && docker compose up -d` |
 
-Images: `ghcr.io/funnelcloudservices/browser2onvif` for `linux/amd64` and `linux/arm64` (tags: the version, `alpha` / `beta` for test builds,
-`latest` for releases). You can also build locally with `docker build -t browser2onvif .`.
+Images: `ghcr.io/funnelcloudservices/browser2onvif` for `linux/amd64` and `linux/arm64` (tags: the version, `beta` for the current
+2.0 beta (`alpha` stays on the last alpha, 2.0.0-alpha.14), `latest` for releases). You can also build locally with `docker build -t browser2onvif .`.
 
 ## Quick start (Docker Compose)
 
@@ -49,7 +50,7 @@ A ready-made template is in the repository: [`unraid/browser2onvif.xml`](../unra
      -o /boot/config/plugins/dockerMan/templates-user/my-Browser2ONVIF.xml
    ```
    (or copy the file there by hand). Without the template, use **Docker** -> **Add Container** and enter
-   `ghcr.io/funnelcloudservices/browser2onvif:alpha` as the Repository, then add the path, ports and variables listed below.
+   `ghcr.io/funnelcloudservices/browser2onvif:beta` as the Repository, then add the path, ports and variables listed below.
 2. **Docker** tab -> **Add Container** -> **Template** dropdown -> pick **Browser2ONVIF**.
    * **UniFi Protect:** set **Network Type** to **Custom: br0**, give it a fixed IP (for example 192.168.1.210) and leave
      *Advertise IP* blank. Protect wants one IP per camera, so run one container per Protect camera (own IP, own AppData folder).

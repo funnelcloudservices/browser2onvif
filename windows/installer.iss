@@ -63,7 +63,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
 Name: "runatlogin"; Description: "Open Browser2ONVIF when I sign in to Windows"; GroupDescription: "Startup:"; Flags: unchecked
-Name: "firewall"; Description: "Allow Browser2ONVIF through Windows Firewall (ONVIF discovery UDP 3702, ONVIF TCP 8100-8199, RTSP TCP 8600-8699)"; GroupDescription: "Network:"
+Name: "firewall"; Description: "Allow Browser2ONVIF through Windows Firewall (ONVIF discovery UDP 3702, ONVIF TCP 8100-8199, RTSP TCP 8600-8699; all network profiles)"; GroupDescription: "Network:"
 Name: "runasadmin"; Description: "Always run as administrator (enables dedicated camera IP addresses; UAC asks at each launch)"; GroupDescription: "Network:"; Flags: unchecked
 
 [Files]
@@ -80,9 +80,16 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueType: string; ValueName: "{app}\{#AppExe}"; ValueData: "~ RUNASADMIN"; Tasks: runasadmin; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Browser2ONVIF"" dir=in action=allow program=""{app}\{#AppExe}"" enable=yes profile=private,domain"; Flags: runhidden; Tasks: firewall
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Browser2ONVIF ONVIF discovery"" dir=in action=allow protocol=UDP localport=3702 enable=yes profile=private,domain"; Flags: runhidden; Tasks: firewall
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Browser2ONVIF ONVIF and RTSP"" dir=in action=allow protocol=TCP localport=8100-8199,8600-8699 enable=yes profile=private,domain"; Flags: runhidden; Tasks: firewall
+; Remove any rules from an earlier install first (older builds scoped them to Private/Domain only), so an upgrade
+; replaces them instead of adding duplicates. A missing rule just makes netsh exit non-zero, which is ignored.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Browser2ONVIF"""; Flags: runhidden; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Browser2ONVIF ONVIF discovery"""; Flags: runhidden; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Browser2ONVIF ONVIF and RTSP"""; Flags: runhidden; Tasks: firewall
+; profile=any: Windows marks new networks Public by default, and Private/Domain-only rules left ONVIF/RTSP blocked
+; from the LAN there. The rules stay limited to the app program and its own ports.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Browser2ONVIF"" dir=in action=allow program=""{app}\{#AppExe}"" enable=yes profile=any"; Flags: runhidden; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Browser2ONVIF ONVIF discovery"" dir=in action=allow protocol=UDP localport=3702 enable=yes profile=any"; Flags: runhidden; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Browser2ONVIF ONVIF and RTSP"" dir=in action=allow protocol=TCP localport=8100-8199,8600-8699 enable=yes profile=any"; Flags: runhidden; Tasks: firewall
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 ; Hands-free update (the app passes /SILENT ... /RELAUNCH=1): start the new version again, as the signed-in user.
 Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: ShouldRelaunch

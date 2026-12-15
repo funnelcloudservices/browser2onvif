@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>Browser2ONVIF</Name>
-  <Repository>ghcr.io/funnelcloudservices/browser2onvif:alpha</Repository>
+  <Repository>ghcr.io/funnelcloudservices/browser2onvif:beta</Repository>
   <Registry>https://github.com/funnelcloudservices/browser2onvif/pkgs/container/browser2onvif</Registry>
   <Network>bridge</Network>
   <MyIP/>
@@ -9,13 +9,13 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/funnelcloudservices/browser2onvif/issues</Support>
   <Project>https://browser2onvif.com/</Project>
-  <Overview>Browser2ONVIF (Early Alpha) turns webpages (weather radar, flight tracker, dashboards) into virtual ONVIF/RTSP cameras that UniFi Protect, Frigate, Blue Iris and Home Assistant can use. Headless Chromium renders each page, FFmpeg encodes H.264. Webpage capture only (no desktop window capture in Docker).&#13;
+  <Overview>Browser2ONVIF (Beta) turns webpages (weather radar, flight tracker, dashboards) into virtual ONVIF/RTSP cameras that UniFi Protect, Frigate, Blue Iris and Home Assistant can use. Headless Chromium renders each page, FFmpeg encodes H.264. Webpage capture only (no desktop window capture in Docker).&#13;
 &#13;
 UNIFI PROTECT: Protect wants one IP address per camera. Change Network Type to "Custom: br0", assign a static LAN IP, and run one container per Protect camera. Leave B2O_ADVERTISE_IP blank on br0.&#13;
 &#13;
 FRIGATE / BLUE IRIS / HOME ASSISTANT: keep Network Type "Bridge", set B2O_ADVERTISE_IP to your Unraid server's LAN IP, and add cameras by URL (rtsp://SERVER-IP:8600/live, then 8601, ...).&#13;
 &#13;
-The web UI needs an access token. Leave B2O_UI_TOKEN blank and one is generated and saved in the appdata folder (file ui-token). Alpha builds expire 30 days after they are built.</Overview>
+The web UI needs an access token. Leave B2O_UI_TOKEN blank and one is generated and saved in the appdata folder (file ui-token). Beta build: the Docker image is included but not yet tested beyond basic checks, so please report problems on GitHub. Beta builds expire 60 days after they are built; pull the image again to get a newer one.</Overview>
   <Category>Security: Network:Other MediaApp:Video</Category>
   <WebUI>http://[IP]:[PORT:8090]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/unraid/browser2onvif.xml</TemplateURL>

@@ -489,12 +489,12 @@ except ImportError:
     ok(True, "pyyaml missing: compose / workflow checks skipped")
 ok(subprocess.run(["bash", "-n", os.path.join(ROOT, "docker", "smoke_test.sh")]).returncode == 0, "docker/smoke_test.sh passes bash -n")
 docs = read("docs", "DOCKER.md")
-ok("Unraid" in docs and "macvlan" in docs and "B2O_UI_TOKEN" in docs and "/dev/dri" in docs and "Alpha" in docs, "docs/DOCKER.md covers Unraid, macvlan, env vars, GPU, alpha status")
+ok("Unraid" in docs and "macvlan" in docs and "B2O_UI_TOKEN" in docs and "/dev/dri" in docs and "Beta" in docs and ":beta" in docs, "docs/DOCKER.md covers Unraid, macvlan, env vars, GPU, beta status")
 section("Unraid template")
 import xml.etree.ElementTree as ET
 _ux = ET.parse(os.path.join(ROOT, "unraid", "browser2onvif.xml")).getroot()
 ok(_ux.tag == "Container" and _ux.findtext("Name") == "Browser2ONVIF", "unraid template parses; Name is Browser2ONVIF")
-ok(_ux.findtext("Repository") == "ghcr.io/funnelcloudservices/browser2onvif:alpha", "unraid template: GHCR alpha image")
+ok(_ux.findtext("Repository") == "ghcr.io/funnelcloudservices/browser2onvif:beta", "unraid template: GHCR beta image")
 ok(_ux.findtext("Network") == "bridge" and "br0" in (_ux.findtext("Overview") or ""), "unraid template: bridge by default, Overview explains Custom: br0 for UniFi Protect")
 ok(_ux.findtext("WebUI") == "http://[IP]:[PORT:8090]/", "unraid template: WebUI on 8090")
 ok(all((_ux.findtext(k) or "").startswith("https://") for k in ("Registry", "Support", "Project", "Icon")), "unraid template: https Registry / Support / Project / Icon")
@@ -510,7 +510,7 @@ ok(not _re.search(r"\b(?:10\.\d+|172\.(?:1[6-9]|2\d|3[01])|192\.168\.(?!1\.))\.\
 ok("unraid/browser2onvif.xml" in docs and "my-Browser2ONVIF.xml" in docs and "Custom: br0" in docs and "repository is private" not in docs, "docs/DOCKER.md: Unraid template steps, br0, no 'private' note")
 ok("unraid/browser2onvif.xml" in read("README.md") and "my-Browser2ONVIF.xml" in read("README.md"), "README links the Unraid template")
 readme = read("README.md")
-ok("## Docker (Alpha)" in readme and "docs/DOCKER.md" in readme and "Alpha Build" in readme and "/issues" in readme, "README: Docker section and Alpha Build notice")
+ok("## Docker (Beta" in readme and "docs/DOCKER.md" in readme and "Beta Build" in readme and "/issues" in readme, "README: Docker section and Beta Build notice")
 ok("Docker image" in read("THIRD_PARTY_NOTICES.md") and "GPL" in read("THIRD_PARTY_NOTICES.md"), "THIRD_PARTY_NOTICES documents the Debian ffmpeg license")
 
 section("slow CPU screenshots (Docker) never fall out of sync")

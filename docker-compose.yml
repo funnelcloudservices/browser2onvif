@@ -1,4 +1,4 @@
-# Browser2ONVIF (Alpha) - Docker Compose
+# Browser2ONVIF (Beta) - Docker Compose
 # Full guide: docs/DOCKER.md. Pick ONE service (the others sit behind Compose profiles):
 #
 #   docker compose up -d                       # "browser2onvif": bridge + published ports (Frigate, Blue Iris, HA, NVRs)
@@ -9,7 +9,7 @@
 # (docker compose exec browser2onvif cat /data/ui-token). Set B2O_UI_PASSWORD to sign in with a password instead.
 
 x-browser2onvif: &b2o
-  image: ghcr.io/funnelcloudservices/browser2onvif:alpha   # Alpha image; switch to :latest once a release is out
+  image: ghcr.io/funnelcloudservices/browser2onvif:beta    # Beta image (not yet tested beyond basic checks); :latest arrives with 2.0.0
   # build: .                                   # or build the image from this folder
   restart: unless-stopped
   shm_size: "512m"                             # Chromium renders faster with a bigger /dev/shm

@@ -620,6 +620,18 @@ for needle, label in (("[Setup]", "Setup section"), ("{autopf}\\{#AppName}", "Pr
                       ("OutputBaseFilename={#OutputBaseName}", "output name from build script"), ("{group}\\{#AppName}", "Start Menu shortcut")):
     ok(needle in iss, f"installer.iss: {label}")
 ok(iss.count("[") >= 8 and "#ifndef AppVersion" in iss, "installer.iss defines are overridable")
+_run = iss.split("[Run]", 1)[1].split("[UninstallRun]", 1)[0]
+_uninst = iss.split("[UninstallRun]", 1)[1].split("[UninstallDelete]", 1)[0]
+_adds = [l for l in _run.splitlines() if "firewall add rule" in l]
+ok(len(_adds) == 3 and all("profile=any" in l for l in _adds) and "profile=private" not in iss,
+   "installer.iss: firewall rules cover every network profile (Public is the Windows default for new networks)")
+ok('program=""{app}\\{#AppExe}""' in _adds[0] and "protocol=UDP localport=3702" in _adds[1] and "localport=8100-8199,8600-8699" in _adds[2],
+   "installer.iss: firewall rules stay scoped to the app program and its ports")
+_names = ["Browser2ONVIF", "Browser2ONVIF ONVIF discovery", "Browser2ONVIF ONVIF and RTSP"]
+for _n in _names:
+    _del = f'firewall delete rule name=""{_n}"""'
+    ok(_del in _run and _run.index(_del) < _run.index("firewall add rule") and _del in _uninst and f'add rule name=""{_n}""' in _run,
+       f"installer.iss: '{_n}' rule replaced on upgrade and removed on uninstall")
 ps = read("windows/build_win.ps1")
 for needle, label in (('[ValidateSet("release", "beta", "alpha")][string]$Channel', "-Channel"), ("$ExpiresDays", "-ExpiresDays"), ("$Version", "-Version"),
                       ("'^--channel$'", "--Channel GNU style"), ("build_info.json", "build_info.json stamp"), ("PyInstaller", "PyInstaller"),
