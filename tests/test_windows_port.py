@@ -611,6 +611,74 @@ finally:
 ok("X-Auth-Token" in read("windows/launcher.py") and "/api/shutdown" in read("windows/launcher.py"), "window close -> clean /api/shutdown")
 ok("_parent_alive" in read("ui_server.py"), "engine exits when the Windows launcher dies")
 
+section("launcher: leftover app window after a crash")
+_prof = r"C:\Users\u\AppData\Local\Browser2ONVIF\app-window"
+_rows = [
+    (101, r'"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --app=http://127.0.0.1:1/?token=t --user-data-dir=C:\Users\u\AppData\Local\Browser2ONVIF\app-window --new-window'),
+    (102, r'"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --type=renderer --user-data-dir="C:\Users\U\AppData\Local\Browser2ONVIF\app-window" --lang=en-US'),
+    (103, r'"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --profile-directory=Default'),
+    (104, r'"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --user-data-dir=C:\Users\u\AppData\Local\Browser2ONVIF\app-window2'),
+    (105, r'"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --user-data-dir="C:\Users\u\AppData\Local\Browser2ONVIF\profiles\cam1"'),
+    (106, r'msedge.exe --user-data-dir=C:/Users/u/AppData/Local/Browser2ONVIF/app-window\ --type=gpu-process'),
+    (107, ""),
+]
+ok(launcher.app_window_pids(_rows, _prof) == [101, 102, 106], "app-window processes matched by exact profile (quotes, case, slashes)")
+ok(launcher.app_window_pids(_rows, _prof, own_pid=101) == [102, 106], "own PID never matched")
+_killed = []
+ok(launcher.close_app_windows(_prof, process_list=lambda: _rows, kill_tree=_killed.append) == [101, 102, 106] and _killed == [101, 102, 106],
+   "leftover app window processes are ended; the user's Edge and camera profiles are left alone")
+ok(launcher.close_app_windows(_prof, process_list=lambda: 1 / 0, kill_tree=_killed.append) == [], "process lookup failure never blocks launch")
+
+
+class _FakeProc:
+    def __init__(self, polls, clock):
+        self.polls, self.clock = list(polls), clock
+
+    def poll(self):
+        self.clock.t += 0.5
+        return self.polls.pop(0) if self.polls else 0
+
+
+class _Clock:
+    t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def _launch(window_polls, find_results, server_alive=True):
+    L = launcher.Launcher()
+    clk = _Clock()
+    L.server = types.SimpleNamespace(poll=lambda: None if server_alive else 0)
+    procs, finds, closed = [], list(find_results), []
+
+    def popen(cmd):
+        procs.append(_FakeProc(window_polls.pop(0), clk))
+        return procs[-1]
+
+    def find(profile):
+        clk.t += 2
+        return finds.pop(0) if finds else []
+
+    L.run_app_window(["msedge"], _prof, popen=popen, clock=clk, sleep=lambda s: None, find=find, close=closed.append)
+    return len(procs), closed, finds
+
+
+n, closed, _ = _launch([[None] * 20 + [0]], [])
+ok(n == 1 and closed == [], "window open > a few seconds then closed: treated as the user closing it")
+n, closed, left = _launch([[0]], [[9], [9], [9], []])
+ok(n == 1 and closed == [] and left == [], "instant exit that handed off: launcher watches the other instance instead of quitting")
+n, closed, _ = _launch([[0], [None] * 20 + [0]], [[]])
+ok(n == 2 and closed == [_prof], "instant exit with nothing left: profile cleared and the window retried once")
+n, closed, _ = _launch([[0], [0]], [[], []])
+ok(n == 2, "retry happens only once")
+n, closed, _ = _launch([[None] * 50], [], server_alive=False)
+ok(n == 1 and closed == [_prof], "engine stopped (/api/shutdown or crash): its app window is closed too")
+_lsrc = read("windows/launcher.py")
+ok("close_app_windows(profile)" in _lsrc.split("def run(self):", 1)[1].split("self.start_server()", 1)[0],
+   "launcher clears a crashed run's app window before starting")
+ok("close_app_windows(self.profile)" in _lsrc.split("def run(self):", 1)[1], "launcher closes its app window on exit")
+
 section("packaging files")
 iss = read("windows/installer.iss")
 for needle, label in (("[Setup]", "Setup section"), ("{autopf}\\{#AppName}", "Program Files install"), ("SetupIconFile={#IconFile}", "icon"),

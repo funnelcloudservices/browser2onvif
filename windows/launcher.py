@@ -26,6 +26,8 @@ if ROOT not in sys.path:
 
 APP_TITLE = "Browser2ONVIF"
 CREATE_NO_WINDOW = 0x08000000
+HANDOFF_SECONDS = 5      # an app window that exits this fast handed off to another instance (or failed to start)
+WATCH_INTERVAL = 2       # seconds between checks while the app window is open
 
 
 def server_command(frozen=None, executable=None):
@@ -55,6 +57,53 @@ def browser_app_command(browser, url, profile):
             "--no-default-browser-check", "--disable-extensions", "--window-size=1280,860", "--new-window"]
 
 
+def _norm(text):
+    return str(text).replace('"', "").replace("/", "\\").lower()
+
+
+def app_window_pids(rows, profile, own_pid=None):
+    """PIDs in [(pid, command_line)] whose command line uses exactly our app-window --user-data-dir.
+    Matching the full profile path means the user's own Edge / Chrome windows are never touched."""
+    needle = "--user-data-dir=" + _norm(profile).rstrip("\\")
+    pids = set()
+    for pid, command in rows:
+        command = _norm(command)
+        at = command.find(needle)
+        while at != -1:
+            rest = command[at + len(needle):].lstrip("\\")   # allow a trailing backslash
+            if (rest == "" or rest[0] == " ") and pid != own_pid:
+                pids.add(int(pid))
+                break
+            at = command.find(needle, at + 1)
+    return sorted(pids)
+
+
+def find_app_windows(profile, process_list=None):
+    """PIDs of browser processes (any Edge/Chrome process type) holding our app-window profile."""
+    if process_list is None:
+        import platform_win
+        process_list = platform_win.process_list
+    try:
+        return app_window_pids(process_list(), profile, os.getpid())
+    except Exception:
+        return []
+
+
+def close_app_windows(profile, process_list=None, kill_tree=None):
+    """End app windows left by a crashed or killed run (or still open when we quit). Returns the PIDs ended."""
+    pids = find_app_windows(profile, process_list)
+    if pids:
+        if kill_tree is None:
+            import platform_win
+            kill_tree = platform_win.kill_tree
+        for pid in pids:
+            try:
+                kill_tree(pid)
+            except Exception:
+                pass
+    return pids
+
+
 def find_app_browser():
     """Prefer Edge (always present on Windows 10/11) for the app window, then Chrome."""
     import platform_win
@@ -74,6 +123,7 @@ class Launcher:
         self.window = None
         self.tracker = None
         self.quitting = threading.Event()
+        self.profile = None
 
     def start_server(self):
         kwargs = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
@@ -113,13 +163,48 @@ class Launcher:
             import platform_win
             profile = os.path.join(platform_win.support_dir_path(), "app-window")
             os.makedirs(profile, exist_ok=True)
-            self.window = subprocess.Popen(browser_app_command(browser, url, profile))
-            self.window.wait()
+            self.profile = profile
+            self.run_app_window(browser_app_command(browser, url, profile), profile)
             return
         import webbrowser
         webbrowser.open(url)
         while not self.quitting.is_set() and self.server.poll() is None:
             time.sleep(1)
+
+    def run_app_window(self, command, profile, popen=None, clock=None, sleep=None, find=None, close=None):
+        """Open the Edge/Chrome --app window and return once the user has closed it (or the engine stopped).
+        A window that exits within HANDOFF_SECONDS handed its URL to another instance on the same profile
+        (e.g. one left by a crash), so that is not the user closing it: watch that instance instead, or, if
+        none is left, clear the profile and try once more."""
+        popen = popen or subprocess.Popen
+        clock = clock or time.monotonic
+        sleep = sleep or time.sleep
+        find = find or find_app_windows
+        close = close or close_app_windows
+        for attempt in range(2):
+            started = clock()
+            self.window = popen(command)
+            while self.window.poll() is None:
+                if self.engine_stopped():
+                    close(profile)     # the engine quit (/api/shutdown or a crash): take its window with it
+                    return
+                sleep(WATCH_INTERVAL / 4)
+            if clock() - started >= HANDOFF_SECONDS:
+                return                 # the user closed the window
+            if find(profile):          # handed off: the window lives on in that instance, so watch it
+                while find(profile):
+                    if self.engine_stopped():
+                        close(profile)
+                        return
+                    sleep(WATCH_INTERVAL)
+                return
+            if attempt == 0:           # exited at once and left nothing behind: clear the profile, retry once
+                close(profile)
+                continue
+            return
+
+    def engine_stopped(self):
+        return self.quitting.is_set() or (self.server is not None and self.server.poll() is not None)
 
     def run_tray(self):
         try:
@@ -154,7 +239,17 @@ class Launcher:
         except Exception:
             self.tracker = None   # window memory is a convenience; never block the app
 
+    def app_window_profile(self):
+        try:
+            import platform_win
+            return os.path.join(platform_win.support_dir_path(), "app-window")
+        except Exception:
+            return None
+
     def run(self):
+        profile = self.app_window_profile()
+        if profile and sys.platform == "win32":
+            close_app_windows(profile)   # a crashed/killed run's window would swallow ours and end this launch
         self.start_server()
         self.start_window_tracker()
         try:
@@ -164,6 +259,8 @@ class Launcher:
             if self.tracker:
                 self.tracker.stop()
             self.shutdown_server()
+            if self.profile:
+                close_app_windows(self.profile)   # e.g. tray Quit with the window still open
 
 
 def main(argv=None):
