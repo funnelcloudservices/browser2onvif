@@ -452,6 +452,36 @@ docker compose exec browser2onvif cat /data/ui-token   # then open http://<docke
 
 Full guide with Unraid steps, every environment variable and GPU passthrough: [docs/DOCKER.md](docs/DOCKER.md).
 
+## Bare-Metal Linux
+
+Run Browser2ONVIF directly on plain Linux without Docker (Debian/Ubuntu, Fedora/RHEL/Rocky/Alma, and Arch on `x86_64` and `aarch64`). Like Docker mode, bare-metal Linux captures **webpages only** using headless Chromium.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/install.sh | sudo bash
+```
+
+The installer sets up a dedicated `browser2onvif` system user, installs system dependencies (Python 3, Chromium, FFmpeg, `procps`, fonts, and optional PulseAudio / VA-API drivers), creates an isolated Python venv in `/opt/browser2onvif`, stores persistent config and data in `/var/lib/browser2onvif`, and enables a `systemd` service.
+
+After installation:
+
+```bash
+sudo cat /var/lib/browser2onvif/ui-token     # Web UI access token (open http://<host-ip>:8090/)
+sudo systemctl status browser2onvif          # service status
+sudo journalctl -u browser2onvif -f          # live logs
+```
+
+* **Configuration:** edit `/etc/browser2onvif/browser2onvif.env` (supports the same `B2O_*` variables documented in [docs/DOCKER.md](docs/DOCKER.md)) and run `sudo systemctl restart browser2onvif`.
+* **Upgrade:** re-run the same one-liner — existing `cameras.json`, `secrets.json`, `ui-token`, and `browser2onvif.env` are preserved.
+* **Options:** pass flags with `bash -s --`, e.g. `--port 8095`, `--ref v2.0.0-beta.2`, `--dry-run`, or `--no-service`.
+* **Uninstall:**
+  ```bash
+  # Remove app and service, preserving /var/lib/browser2onvif and /etc/browser2onvif:
+  curl -fsSL https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/install.sh | sudo bash -s -- --uninstall
+
+  # Remove everything including data, config, and the browser2onvif user:
+  curl -fsSL https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/install.sh | sudo bash -s -- --uninstall --purge
+  ```
+
 ## Licenses and third-party notices
 
 Browser2ONVIF is proprietary software (see [LICENSE](LICENSE)). It ships FFmpeg as a separate **LGPL** executable
