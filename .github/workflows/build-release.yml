@@ -19,7 +19,7 @@ on:
   push:
     tags: ["v*"]
 
-# Default to read-only; only the release jobs get contents: write and only publish-docker gets packages: write.
+# Default to read-only; only the release jobs get contents/id-token/attestations: write and only publish-docker gets packages: write.
 permissions:
   contents: read
 
@@ -46,6 +46,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
           python -m pip install --upgrade pillow pyyaml
+      - name: Lint install.sh
+        run: |
+          bash -n install.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S error install.sh
+          fi
       - name: Run suites
         run: |
           set -e
@@ -53,7 +59,7 @@ jobs:
                    tests/test_screen_capture.py tests/test_security_hardening.py tests/test_updater.py \
                    tests/smoke_test_ui.py tests/test_windows_port.py tests/test_lgpl_ffmpeg.py \
                    tests/test_docker_support.py tests/test_diagnostics.py tests/test_ui_form_persistence.py tests/test_overlays.py \
-                   tests/test_camera_resolution_fps.py tests/test_ip_pinning.py tests/test_window_ui_state.py tests/test_camera_windows.py tests/test_unifi_adopt.py tests/test_unifi_adoption_status.py tests/test_unifi_adopt_verifying.py tests/test_addr_in_use.py tests/test_macos_signing.py tests/test_auto_refresh.py tests/test_auto_refresh_camera.py tests/test_audio.py tests/test_alias_watchdog.py tests/test_alerts.py tests/test_update_check.py tests/test_crop.py tests/test_page_actions.py tests/test_config_backup.py; do
+                   tests/test_camera_resolution_fps.py tests/test_ip_pinning.py tests/test_window_ui_state.py tests/test_camera_windows.py tests/test_unifi_adopt.py tests/test_unifi_adoption_status.py tests/test_unifi_adopt_verifying.py tests/test_addr_in_use.py tests/test_macos_signing.py tests/test_auto_refresh.py tests/test_auto_refresh_camera.py tests/test_audio.py tests/test_alias_watchdog.py tests/test_alerts.py tests/test_update_check.py tests/test_crop.py tests/test_page_actions.py tests/test_config_backup.py tests/test_linux_installer.py; do
             echo "::group::$t"; python "$t"; echo "::endgroup::"
           done
           python -m unittest -v tests/test_dmg_packaging.py
@@ -340,12 +346,27 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: browser2onvif-macos
           path: artifacts
-      - name: Create the release with the macOS .dmg (or refresh assets on a re-run)
+      - name: Prepare bare-metal Linux installer and SHA-256 checksum
+        run: |
+          set -euo pipefail
+          cp install.sh artifacts/install.sh
+          (cd artifacts && sha256sum install.sh > install.sh.sha256)
+          cat artifacts/install.sh.sha256
+      - name: Attest build provenance (macOS .dmg + install.sh)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/*.dmg
+            artifacts/install.sh
+      - name: Create the release with the macOS .dmg and Linux installer (or refresh assets on a re-run)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -367,11 +388,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: browser2onvif-windows
           path: artifacts
+      - name: Attest build provenance (Windows Setup.exe)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: artifacts/*-Windows-Setup.exe
       - name: Upload Windows assets to the existing release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

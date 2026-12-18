@@ -482,6 +482,34 @@ sudo journalctl -u browser2onvif -f          # live logs
   curl -fsSL https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/install.sh | sudo bash -s -- --uninstall --purge
   ```
 
+### Verifying the installer & release assets
+
+If you prefer not to pipe `main` straight into `sudo bash`:
+
+* **Preview without `sudo` (`--dry-run`):** prints every package, path, and `systemd` change without touching the system:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/install.sh | bash -s -- --dry-run
+  ```
+* **Download from a GitHub Release, verify SHA-256 + GitHub Build Provenance (Sigstore), inspect, and install pinned to that tag:**
+  ```bash
+  TAG="v2.0.0-beta.3"   # replace with the release tag you want
+  BASE="https://github.com/funnelcloudservices/browser2onvif/releases/download/${TAG}"
+  curl -fsSLO "${BASE}/install.sh"
+  curl -fsSLO "${BASE}/install.sh.sha256"
+
+  # 1. Verify the SHA-256 checksum
+  sha256sum -c install.sh.sha256
+
+  # 2. Verify cryptographic build provenance from this repo's CI (requires GitHub CLI `gh`)
+  gh attestation verify install.sh -R funnelcloudservices/browser2onvif
+
+  # 3. Inspect and run pinned to the same tag
+  less install.sh
+  sudo bash install.sh --ref "${TAG}"
+  ```
+
+Every release starting after `v2.0.0-beta.2` also ships `.sha256` checksums and GitHub Build Provenance attestations for the macOS `.dmg` and Windows `Setup.exe` installers — verify any downloaded release file with `gh attestation verify <file> -R funnelcloudservices/browser2onvif`.
+
 ## Licenses and third-party notices
 
 Browser2ONVIF is proprietary software (see [LICENSE](LICENSE)). It ships FFmpeg as a separate **LGPL** executable

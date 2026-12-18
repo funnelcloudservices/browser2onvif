@@ -257,6 +257,52 @@ ok("## Bare-Metal Linux" in readme, "README has Bare-Metal Linux section")
 ok("raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/install.sh" in readme, "README includes curl one-liner")
 ok("--uninstall" in readme and "--purge" in readme, "README documents uninstall and purge")
 ok("systemctl status browser2onvif" in readme and "journalctl -u browser2onvif" in readme, "README documents systemd commands")
+ok("--dry-run" in readme, "README documents --dry-run preview")
+ok("install.sh.sha256" in readme and "sha256sum -c install.sh.sha256" in readme, "README documents SHA-256 checksum verification")
+ok("gh attestation verify install.sh -R funnelcloudservices/browser2onvif" in readme, "README documents gh attestation verify")
+
+# ---------------------------------------------------------------- CI workflow & attestations
+section("CI release workflow: install.sh checksum & GitHub attestations")
+WF_PATH = os.path.join(ROOT, ".github", "workflows", "build-release.yml")
+wf_raw = read_text(WF_PATH)
+try:
+    import yaml
+    wf = yaml.safe_load(wf_raw)
+except ImportError:
+    wf = None
+
+ok(isinstance(wf, dict) and "jobs" in wf, "build-release.yml is valid YAML")
+if isinstance(wf, dict):
+    test_steps = wf["jobs"]["test"]["steps"]
+    ok(any("bash -n install.sh" in (s.get("run") or "") for s in test_steps), "test job runs bash -n install.sh")
+    ok("tests/test_linux_installer.py" in (test_steps[-1].get("run") or ""), "test job runs tests/test_linux_installer.py")
+
+    rel = wf["jobs"]["release"]
+    ok(rel.get("needs") == ["test", "build-macos"], "release job preserves macOS-first needs")
+    ok("refs/tags/v" in str(rel.get("if", "")), "release job runs on version tags only")
+    rel_perms = rel.get("permissions") or {}
+    ok(rel_perms.get("contents") == "write" and rel_perms.get("id-token") == "write" and rel_perms.get("attestations") == "write",
+       "release job sets contents/id-token/attestations: write")
+    rel_steps = rel.get("steps") or []
+    ok(any((s.get("uses") or "").startswith("actions/checkout@") for s in rel_steps), "release job checks out repo for install.sh")
+    ok(any("sha256sum install.sh > install.sh.sha256" in (s.get("run") or "") for s in rel_steps), "release job generates install.sh.sha256")
+    rel_attest = [s for s in rel_steps if (s.get("uses") or "").startswith("actions/attest-build-provenance@")]
+    ok(len(rel_attest) == 1, "release job uses actions/attest-build-provenance")
+    if rel_attest:
+        subj = str((rel_attest[0].get("with") or {}).get("subject-path", ""))
+        ok("artifacts/*.dmg" in subj and "artifacts/install.sh" in subj, "release job attests both macOS .dmg and install.sh")
+
+    rel_win = wf["jobs"]["release-windows"]
+    ok("refs/tags/v" in str(rel_win.get("if", "")), "release-windows job runs on version tags only")
+    win_perms = rel_win.get("permissions") or {}
+    ok(win_perms.get("contents") == "write" and win_perms.get("id-token") == "write" and win_perms.get("attestations") == "write",
+       "release-windows job sets contents/id-token/attestations: write")
+    win_steps = rel_win.get("steps") or []
+    win_attest = [s for s in win_steps if (s.get("uses") or "").startswith("actions/attest-build-provenance@")]
+    ok(len(win_attest) == 1, "release-windows job uses actions/attest-build-provenance")
+    if win_attest:
+        wsubj = str((win_attest[0].get("with") or {}).get("subject-path", ""))
+        ok("artifacts/*-Windows-Setup.exe" in wsubj, "release-windows job attests Windows Setup.exe")
 
 print(f"\n{passed}/{passed + failed} passed")
 sys.exit(0 if failed == 0 else 1)
