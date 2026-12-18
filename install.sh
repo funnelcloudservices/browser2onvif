@@ -326,7 +326,14 @@ run_root() {
 # so a snap-backed Chromium can never serve the browser2onvif service user. Treat it as unusable.
 is_snap_chrome() {
     local bin="$1" target=""
+    # /snap/bin/<app> launchers are symlinks to the snapd binary (/usr/bin/snap).
+    case "${bin}" in
+        /snap/bin/*) return 0 ;;
+    esac
     target="$(readlink -f "${bin}" 2>/dev/null || printf '%s' "${bin}")"
+    case "${target}" in
+        */snapd) return 0 ;;
+    esac
     case "${target}" in
         /snap/*|/var/lib/snapd/*) return 0 ;;
     esac
@@ -865,11 +872,7 @@ do_install() {
         if [[ -n "${current_chrome}" ]] && is_snap_chrome "${current_chrome}" && [[ -n "${chrome_bin}" ]] \
             && ! is_snap_chrome "${chrome_bin}"; then
             log "Replacing snap-backed B2O_CHROME_PATH=${current_chrome} with ${chrome_bin} in ${env_file}"
-            if [[ "${use_root_ops}" -eq 1 ]]; then
-                run_root bash -c "$(declare -f update_env_key); update_env_key "$1" "$2" "$3"" _ "${env_file}" "B2O_CHROME_PATH" "${chrome_bin}"
-            else
-                update_env_key "${env_file}" "B2O_CHROME_PATH" "${chrome_bin}"
-            fi
+            update_env_key "${env_file}" "B2O_CHROME_PATH" "${chrome_bin}"
         fi
         if [[ "${PORT_EXPLICIT}" -eq 1 ]]; then
             if [[ "${use_root_ops}" -eq 1 ]]; then
