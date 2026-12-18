@@ -41,7 +41,6 @@ DRY_RUN=0
 
 # Detected runtime facts
 ARCH=""
-DISTRO_ID="unknown"
 DISTRO_NAME="Linux"
 PKG_MANAGER=""
 SUDO=""
@@ -274,7 +273,6 @@ detect_distro() {
     if [[ -r /etc/os-release ]]; then
         # shellcheck disable=SC1091
         . /etc/os-release
-        DISTRO_ID="${ID:-unknown}"
         DISTRO_NAME="${PRETTY_NAME:-${NAME:-Linux}}"
     fi
 
@@ -338,8 +336,8 @@ is_snap_chrome() {
         /snap/*|/var/lib/snapd/*) return 0 ;;
     esac
     # The transitional package installs a small shell wrapper that execs the snap.
-    if [[ -f "${target}" ]] && head -c 4096 "${target}" 2>/dev/null | grep -q '^#!.*sh' \
-        && head -c 4096 "${target}" 2>/dev/null | grep -q '/snap/bin/chromium'; then
+    if [[ -f "${target}" ]] && grep -q '^#!.*sh' <<<"$(head -c 4096 "${target}" 2>/dev/null)" \
+        && grep -q '/snap/bin/chromium' <<<"$(head -c 4096 "${target}" 2>/dev/null)"; then
         return 0
     fi
     return 1
@@ -876,14 +874,14 @@ do_install() {
         fi
         if [[ "${PORT_EXPLICIT}" -eq 1 ]]; then
             if [[ "${use_root_ops}" -eq 1 ]]; then
-                run_root bash -c "$(declare -f update_env_key); update_env_key "$1" "$2" "$3"" _ "${env_file}" "B2O_UI_PORT" "${UI_PORT}"
+                run_root bash -c "$(declare -f update_env_key); update_env_key \"\$1\" \"\$2\" \"\$3\"" _ "${env_file}" "B2O_UI_PORT" "${UI_PORT}"
             else
                 update_env_key "${env_file}" "B2O_UI_PORT" "${UI_PORT}"
             fi
         fi
         if [[ "${HOST_EXPLICIT}" -eq 1 ]]; then
             if [[ "${use_root_ops}" -eq 1 ]]; then
-                run_root bash -c "$(declare -f update_env_key); update_env_key "$1" "$2" "$3"" _ "${env_file}" "B2O_UI_HOST" "${UI_HOST}"
+                run_root bash -c "$(declare -f update_env_key); update_env_key \"\$1\" \"\$2\" \"\$3\"" _ "${env_file}" "B2O_UI_HOST" "${UI_HOST}"
             else
                 update_env_key "${env_file}" "B2O_UI_HOST" "${UI_HOST}"
             fi
