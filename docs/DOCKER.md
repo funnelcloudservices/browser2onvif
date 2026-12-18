@@ -1,7 +1,7 @@
 # Browser2ONVIF in Docker (Beta)
 
 > **Beta build.** The Docker image is included in the beta but not yet tested beyond basic checks (the 2.0 beta has
-> only been fully tested on macOS). Beta builds expire 60 days after they are built. Expect rough edges, and please report bugs at
+> only been fully tested on macOS). Browser2ONVIF is free for alpha and beta builds; beta builds expire 60 days after they are built. Expect rough edges, and please report bugs at
 > [github.com/funnelcloudservices/browser2onvif/issues](https://github.com/funnelcloudservices/browser2onvif/issues)
 > (include the output of `docker logs browser2onvif`; the access token is never written to it).
 

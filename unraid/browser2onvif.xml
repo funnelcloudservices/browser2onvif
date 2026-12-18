@@ -15,7 +15,7 @@ UNIFI PROTECT: Protect wants one IP address per camera. Change Network Type to "
 &#13;
 FRIGATE / BLUE IRIS / HOME ASSISTANT: keep Network Type "Bridge", set B2O_ADVERTISE_IP to your Unraid server's LAN IP, and add cameras by URL (rtsp://SERVER-IP:8600/live, then 8601, ...).&#13;
 &#13;
-The web UI needs an access token. Leave B2O_UI_TOKEN blank and one is generated and saved in the appdata folder (file ui-token). Beta build: the Docker image is included but not yet tested beyond basic checks, so please report problems on GitHub. Beta builds expire 60 days after they are built; pull the image again to get a newer one.</Overview>
+The web UI needs an access token. Leave B2O_UI_TOKEN blank and one is generated and saved in the appdata folder (file ui-token). Beta build: Browser2ONVIF is free for alpha and beta builds. The Docker image is included but not yet tested beyond basic checks, so please report problems on GitHub. Beta builds expire 60 days after they are built; pull the image again to get a newer one.</Overview>
   <Category>Security: Network:Other MediaApp:Video</Category>
   <WebUI>http://[IP]:[PORT:8090]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/funnelcloudservices/browser2onvif/main/unraid/browser2onvif.xml</TemplateURL>

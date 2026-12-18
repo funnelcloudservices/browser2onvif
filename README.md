@@ -6,7 +6,7 @@ Turn any live webpage, macOS app window, or Mac display into a virtual **ONVIF /
 > **Beta Build.** Browser2ONVIF 2.0 is in beta. The **macOS** build has been tested; the **Windows** and **Docker** builds are included but not yet tested beyond basic checks.
 > Expect rough edges, and please report bugs on GitHub:
 > [github.com/funnelcloudservices/browser2onvif/issues](https://github.com/funnelcloudservices/browser2onvif/issues).
-> Beta builds expire 60 days after they are built; check for updates to get a newer one.
+> Browser2ONVIF is **free for alpha and beta builds** (fully unlocked). Beta builds expire 60 days after they are built; check for updates to get a newer one.
 
 Whether it's a live weather radar, flight tracker, status dashboard, or a native macOS app window, Browser2ONVIF captures webpages via Chrome DevTools Protocol (CDP) or Mac windows/displays via native **ScreenCaptureKit**, encodes to H.264 RTSP using Apple's hardware **`h264_videotoolbox`** encoder (on Windows: NVENC / QuickSync / AMF, with an OpenH264 software fallback), advertises over WS-Discovery (UDP 3702) and ONVIF, and exposes each camera on its own optional dedicated LAN IP so UniFi Protect adopts it like a real hardware camera.
 
@@ -393,7 +393,7 @@ Signed builds are planned for every platform. There's no release date yet, and t
 
 ## License
 
-Proprietary — All Rights Reserved. See [LICENSE](LICENSE).
+Proprietary — All Rights Reserved. See [LICENSE](LICENSE). Browser2ONVIF is free to use for alpha and beta builds; pricing and licensing for 2.0 release builds will be announced separately.
 
 
 ## Windows 10/11 (Beta, not yet tested beyond basic checks)
@@ -512,6 +512,6 @@ Every release starting after `v2.0.0-beta.2` also ships `.sha256` checksums and 
 
 ## Licenses and third-party notices
 
-Browser2ONVIF is proprietary software (see [LICENSE](LICENSE)). It ships FFmpeg as a separate **LGPL** executable
+Browser2ONVIF is proprietary software (free for alpha and beta builds; see [LICENSE](LICENSE)). It ships FFmpeg as a separate **LGPL** executable
 (no GPL or nonfree parts) plus a few other open-source pieces; their licenses, versions, checksums and source locations are listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and copied into each app under `licenses/`.
