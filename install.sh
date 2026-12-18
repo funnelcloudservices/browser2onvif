@@ -321,21 +321,64 @@ run_root() {
     fi
 }
 
+# Ubuntu's chromium / chromium-browser apt packages are transitional packages that install the
+# Chromium snap. snapd refuses to run snap apps for system users ("cannot run snap applications"),
+# so a snap-backed Chromium can never serve the browser2onvif service user. Treat it as unusable.
+is_snap_chrome() {
+    local bin="$1" target=""
+    target="$(readlink -f "${bin}" 2>/dev/null || printf '%s' "${bin}")"
+    case "${target}" in
+        /snap/*|/var/lib/snapd/*) return 0 ;;
+    esac
+    # The transitional package installs a small shell wrapper that execs the snap.
+    if [[ -f "${target}" ]] && head -c 4096 "${target}" 2>/dev/null | grep -q '^#!.*sh' \
+        && head -c 4096 "${target}" 2>/dev/null | grep -q '/snap/bin/chromium'; then
+        return 0
+    fi
+    return 1
+}
+
 detect_chrome() {
-    local candidate
-    for candidate in /usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome /usr/bin/google-chrome-stable; do
+    local candidate snap_seen=0
+    for candidate in /usr/bin/google-chrome-stable /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser /snap/bin/chromium; do
         if [[ -x "${candidate}" ]]; then
+            if is_snap_chrome "${candidate}"; then
+                snap_seen=1
+                continue
+            fi
             printf '%s' "${candidate}"
             return 0
         fi
     done
-    for candidate in chromium chromium-browser google-chrome google-chrome-stable; do
+    for candidate in google-chrome-stable google-chrome chromium chromium-browser; do
         if command -v "${candidate}" >/dev/null 2>&1; then
-            command -v "${candidate}"
+            candidate="$(command -v "${candidate}")"
+            if is_snap_chrome "${candidate}"; then
+                snap_seen=1
+                continue
+            fi
+            printf '%s' "${candidate}"
             return 0
         fi
     done
+    [[ "${snap_seen}" -eq 1 ]] && return 2
     return 1
+}
+
+# Debian/Ubuntu fallback when only the Chromium snap is available: Google Chrome's official .deb
+# (amd64 and arm64), installed with apt so its dependencies are resolved.
+install_google_chrome_deb() {
+    local deb=""
+    [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]] || TMP_DIR="$(mktemp -d -t browser2onvif-install.XXXXXX)"
+    deb="${TMP_DIR}/google-chrome-stable.deb"
+    log "No native Chromium package is available (Ubuntu ships Chromium only as a snap, which cannot run as the '${SERVICE_USER}' system user). Installing Google Chrome..."
+    if ! curl -fsSL "https://dl.google.com/linux/direct/google-chrome-stable_current_${ARCH}.deb" -o "${deb}"; then
+        warn "Could not download Google Chrome. Install Google Chrome or a non-snap Chromium manually and set B2O_CHROME_PATH in ${CONFIG_DIR}/browser2onvif.env."
+        return 1
+    fi
+    run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${deb}" \
+        || warn "Could not install Google Chrome. Install Google Chrome or a non-snap Chromium manually and set B2O_CHROME_PATH in ${CONFIG_DIR}/browser2onvif.env."
+    rm -f "${deb}"
 }
 
 detect_ffmpeg() {
@@ -396,10 +439,16 @@ install_dependencies() {
             run_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
             run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends                 python3 python3-venv python3-pip ffmpeg procps ca-certificates curl tar
 
-            # Chromium: prefer already-installed Chrome/Chromium, otherwise try chromium then chromium-browser
+            # Chromium: prefer already-installed Chrome/Chromium, otherwise try chromium then chromium-browser.
+            # On Ubuntu those apt packages only install the Chromium snap, which cannot run as a system
+            # user, so fall back to Google Chrome's official .deb in that case.
             if ! detect_chrome >/dev/null 2>&1; then
                 if ! run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends chromium 2>/dev/null; then
-                    run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends chromium-browser                         || warn "Could not install chromium via apt. Install Chromium or Google Chrome manually and set B2O_CHROME_PATH in ${CONFIG_DIR}/browser2onvif.env."
+                    run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends chromium-browser \
+                        || warn "Could not install chromium via apt."
+                fi
+                if ! detect_chrome >/dev/null 2>&1; then
+                    install_google_chrome_deb || true
                 fi
             fi
 
@@ -810,6 +859,18 @@ do_install() {
         fi
     else
         log "Preserving existing config file: ${env_file}"
+        # Earlier installs on Ubuntu recorded the Chromium snap wrapper, which cannot run as the service user.
+        local current_chrome=""
+        current_chrome="$(sed -n 's/^B2O_CHROME_PATH=//p' "${env_file}" 2>/dev/null | tail -n 1)"
+        if [[ -n "${current_chrome}" ]] && is_snap_chrome "${current_chrome}" && [[ -n "${chrome_bin}" ]] \
+            && ! is_snap_chrome "${chrome_bin}"; then
+            log "Replacing snap-backed B2O_CHROME_PATH=${current_chrome} with ${chrome_bin} in ${env_file}"
+            if [[ "${use_root_ops}" -eq 1 ]]; then
+                run_root bash -c "$(declare -f update_env_key); update_env_key "$1" "$2" "$3"" _ "${env_file}" "B2O_CHROME_PATH" "${chrome_bin}"
+            else
+                update_env_key "${env_file}" "B2O_CHROME_PATH" "${chrome_bin}"
+            fi
+        fi
         if [[ "${PORT_EXPLICIT}" -eq 1 ]]; then
             if [[ "${use_root_ops}" -eq 1 ]]; then
                 run_root bash -c "$(declare -f update_env_key); update_env_key "$1" "$2" "$3"" _ "${env_file}" "B2O_UI_PORT" "${UI_PORT}"
